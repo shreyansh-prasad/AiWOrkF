@@ -118,4 +118,29 @@ test('Repository Scaffolding, Governance Verifier & Brain Distillation Engine', 
     assert.strictEqual(fs.existsSync(path.join(tempDir, 'specs', 'transcript.jsonl')), false);
     assert.strictEqual(fs.existsSync(path.join(tempDir, 'specs', 'execution.log')), false);
   });
+
+  await t.test('7. scaffoldRepository initializes .locks/registry.json and verifyRepository enforces active lock hashes', () => {
+    assert.ok(fs.existsSync(path.join(tempDir, '.locks', 'registry.json')), 'Must scaffold .locks/registry.json');
+    const cleanCheck = verifyRepository({ targetDir: tempDir });
+    assert.strictEqual(cleanCheck.valid, true);
+
+    const fakeTest = path.join(tempDir, 'tests', 'locks', 'fake.test.js');
+    fs.mkdirSync(path.dirname(fakeTest), { recursive: true });
+    fs.writeFileSync(fakeTest, 'assert.ok(true);\n', 'utf8');
+    fs.writeFileSync(path.join(tempDir, '.locks', 'registry.json'), JSON.stringify({
+      version: 1,
+      maxLocks: 20,
+      locks: [{
+        id: 'LOCK-TEST',
+        kind: 'invariant',
+        statement: 'Fake lock',
+        contractTest: { path: 'tests/locks/fake.test.js', sha256: '0000deadbeef' },
+        status: 'active'
+      }]
+    }), 'utf8');
+
+    const failedCheck = verifyRepository({ targetDir: tempDir });
+    assert.strictEqual(failedCheck.valid, false);
+    assert.ok(failedCheck.lockFailures.some(f => f.includes('hash_mismatch')));
+  });
 });

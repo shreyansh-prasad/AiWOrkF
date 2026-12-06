@@ -4,6 +4,7 @@
 import { exec } from 'node:child_process';
 import { promisify } from 'node:util';
 import { assertDistinctAuthorVerifier, recordGateRun, recordEvidence } from './evidence-ledger.js';
+import { verifyLocks } from '../cli/lock.js';
 
 const execAsync = promisify(exec);
 
@@ -132,6 +133,20 @@ export async function runGateSuite(db, params) {
     }
   }
 
+  let lockGateResult = null;
+  if (params.verifyLocks === true) {
+    const lockRes = verifyLocks({ targetDir: params.cwd || process.cwd(), runContractTests: true });
+    lockGateResult = {
+      gateId: 'LOCK-GUARD',
+      sliceId,
+      passed: lockRes.valid,
+      exitCode: lockRes.valid ? 0 : 1,
+      failures: lockRes.failures
+    };
+    results.push(lockGateResult);
+    if (!lockRes.valid) allPassed = false;
+  }
+
   // Update slice state
   const newState = allPassed ? 'gated' : 'failed';
   const now = Math.floor(Date.now() / 1000);
@@ -146,11 +161,17 @@ export async function runGateSuite(db, params) {
     sliceId,
     allPassed,
     newState,
-    results
+    results,
+    lockGateResult
   };
+}
+
+export function verifyLockGate(targetDir = process.cwd(), options = {}) {
+  return verifyLocks({ targetDir, runContractTests: options.runContractTests !== false });
 }
 
 export default {
   executeGate,
-  runGateSuite
+  runGateSuite,
+  verifyLockGate
 };

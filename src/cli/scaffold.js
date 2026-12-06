@@ -2,7 +2,9 @@
 // Deterministic Repository Scaffolding, Governance Verifier & Brain Distillation Engine
 import fs from 'node:fs';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { verifyLocks } from './lock.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -21,7 +23,8 @@ export const LEAK_DENYLIST = [
   '*.db-shm',
   '*.db-wal',
   'node_modules/',
-  '.daemon.pid'
+  '.daemon.pid',
+  '.locks/.preflight-ack'
 ];
 
 /**
@@ -37,7 +40,8 @@ export const ESSENTIAL_STRUCTURE = {
     'specs',
     'docs/decisions',
     '.context',
-    '.context/images'
+    '.context/images',
+    '.locks'
   ],
   files: {
     'AGENTS.md': `# AGENTS.md — Repository Control Plane & Agent Operating Rules
@@ -60,6 +64,7 @@ export const ESSENTIAL_STRUCTURE = {
 9. **Session Continuity via HANDOFF.md:** Always read \`.agent-state/HANDOFF.md\` before starting and update it at the end of every task or session.
 10. **Brain Privacy & Leak Denylist:** Transcripts, logs, and raw AppData files are private. Never commit \`.jsonl\`, transcripts, or brain databases to git.
 11. **Byte-Exact Shims:** \`CLAUDE.md\` and \`GEMINI.md\` must remain 1-line pointer shims to this file.
+12. **Anti-Overwrite Lock Contracts:** Ratified behavioral locks live in \`.locks/registry.json\` + hash-pinned \`tests/locks/\`. Never alter locks, weaken tests, or delete >=25L of guarded code without preflight + human confirmation.
 
 ## 2. File Governance Matrix
 | File / Directory | Purpose | How to Construct | When to Use | When NOT to Edit (Strict Prohibitions) | Authority |
@@ -349,6 +354,14 @@ Thumbs.db
 # Database WAL / SHM
 *.db-shm
 *.db-wal
+.locks/.preflight-ack
+`,
+
+    '.locks/registry.json': `{
+  "version": 1,
+  "maxLocks": 20,
+  "locks": []
+}
 `
   }
 };
@@ -454,10 +467,14 @@ export function verifyRepository(options = {}) {
     }
   }
 
+  const lockCheck = verifyLocks({ targetDir, runContractTests: false });
+  const lockFailures = lockCheck.skipped ? [] : (lockCheck.failures || []);
+
   return {
     targetDir,
-    valid: missingFiles.length === 0,
+    valid: missingFiles.length === 0 && lockFailures.length === 0,
     missingFiles,
+    lockFailures,
     warnings
   };
 }
@@ -522,12 +539,16 @@ if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(__filename
         console.error(`❌ Missing essential files (${result.missingFiles.length}):`);
         result.missingFiles.forEach(f => console.error(`   • ${f}`));
       }
+      if (result.lockFailures && result.lockFailures.length > 0) {
+        console.error(`🔒 Locked invariant failures (${result.lockFailures.length}):`);
+        result.lockFailures.forEach(f => console.error(`   • ${f}`));
+      }
       if (result.warnings.length > 0) {
         console.warn(`⚠️  Warnings (${result.warnings.length}):`);
         result.warnings.forEach(w => console.warn(`   • ${w}`));
       }
       console.log('\nRun "node src/cli/scaffold.js" to bootstrap missing files.\n');
-      process.exit(result.missingFiles.length > 0 ? 1 : 0);
+      process.exit((result.missingFiles.length > 0 || (result.lockFailures && result.lockFailures.length > 0)) ? 1 : 0);
     }
   } else {
     console.log(`\n🏗️  Scaffolding Repository Governance: ${targetDir}`);

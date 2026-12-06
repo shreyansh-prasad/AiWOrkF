@@ -1,0 +1,108 @@
+{
+  "version": 1,
+  "maxLocks": 20,
+  "locks": [
+    {
+      "id": "LOCK-001",
+      "kind": "behavior",
+      "statement": "Claude consultations group into native Sidebar Custom Group via Move to group -> New group -> 'Antigravity' -> Group by Custom (plus ungrouped BK chats).",
+      "ratifiedBy": "User",
+      "ratifiedAt": "2026-12-06",
+      "contractTest": {
+        "path": "tests/locks/lock-001-claude-grouping.test.js",
+        "sha256": "2e0f3272e6c1771105fc855abb90c04f4afa40855aa1142a3d5a1f3aa195ff7d"
+      },
+      "guards": [
+        {
+          "path": "extension/content.js",
+          "symbols": ["ensureChatInAntigravityGroup", "findRowForChatLink", "isChatInFolder", "fillAndSubmitNewGroupModal"]
+        }
+      ],
+      "forbidden": [
+        {
+          "glob": "extension/**",
+          "regex": "assignClaudeProjectViaApi|renderClaudeAntigravityDrawer|syncClaudeAntigravityHideCss|CLAUDE_PROJECT_UUID_CACHE_KEY"
+        }
+      ],
+      "rejected": [
+        {
+          "what": "Claude Projects API (PUT /projects) or injected #ag-antigravity-group CSS-hidden drawer",
+          "why": "Projects are workspaces with instructions, not Sidebar Custom Groups",
+          "docForbiddenRegex": "migrated\\s+(?:sidebar\\s+grouping\\s+)?(?:from\\s+.*)?to\\s+Claude\\s+Projects|Move\\s+to\\s+group.*replaced\\s+by\\s+Add\\s+to\\s+project"
+        }
+      ],
+      "premise": {
+        "claim": "claude.ai sidebar row menu exposes Move to group and New group modal",
+        "lastGreen": "2026-12-06T10:16:21Z"
+      },
+      "status": "active",
+      "reviewBy": "2027-03-01"
+    },
+    {
+      "id": "LOCK-002",
+      "kind": "invariant",
+      "statement": "Short Gemini/Claude transient error banners must fail closed across extension, /api/respond, and pod_cache without caching DONE or spamming chats.",
+      "ratifiedBy": "User",
+      "ratifiedAt": "2026-12-06",
+      "contractTest": {
+        "path": "tests/locks/lock-002-fail-closed-breaker.test.js",
+        "sha256": "10d09cdb613feadd608708d42340ced260501fa05ba1f187e31d1230e71a7c79"
+      },
+      "guards": [
+        {
+          "path": "src/core/circuit-breaker.js",
+          "symbols": ["classifyProviderErrorText", "FailureCircuitBreaker"]
+        },
+        {
+          "path": "src/core/state-machines.js",
+          "symbols": ["savePodCache", "lookupPodCache"]
+        }
+      ],
+      "forbidden": [],
+      "rejected": [
+        {
+          "what": "Treating bare transient error banners as valid DONE responses in pod_cache or /api/respond",
+          "why": "Causes 20+ duplicate failed chats and permanent cache poison",
+          "docForbiddenRegex": ""
+        }
+      ],
+      "premise": {
+        "claim": "FailureCircuitBreaker and classifyProviderErrorText filter transient error banners fail-closed",
+        "lastGreen": "2026-12-06T10:25:01Z"
+      },
+      "status": "active",
+      "reviewBy": "2027-03-01"
+    },
+    {
+      "id": "LOCK-003",
+      "kind": "behavior",
+      "statement": "Role-aware chat continuity reuses healthy author threads (SAME) for same workspace/session and isolates verifier or unhealthy threads (NEW).",
+      "ratifiedBy": "User",
+      "ratifiedAt": "2026-12-06",
+      "contractTest": {
+        "path": "tests/locks/lock-003-role-continuity.test.js",
+        "sha256": "44e48d2864c7b18c53395cff09e90198ff5a28394ee15a0bb636fa5cf6d593d1"
+      },
+      "guards": [
+        {
+          "path": "src/storage/threads.js",
+          "symbols": ["decideChatLifecycle", "recordThreadTurn"]
+        }
+      ],
+      "forbidden": [],
+      "rejected": [
+        {
+          "what": "Opening fresh chats for follow-ups on the same workspace task or letting verifier reuse author thread",
+          "why": "Breaks context continuity or causes self-grading",
+          "docForbiddenRegex": ""
+        }
+      ],
+      "premise": {
+        "claim": "chat_threads persists provider, model, workspace, role, state",
+        "lastGreen": "2026-12-06T10:16:21Z"
+      },
+      "status": "active",
+      "reviewBy": "2027-03-01"
+    }
+  ]
+}

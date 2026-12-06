@@ -36,6 +36,8 @@
     "test:stress": "node tests/extension-stress.test.js",
     "scaffold": "node src/cli/scaffold.js",
     "verify:governance": "node src/cli/scaffold.js --check",
+    "locks:verify": "node src/cli/lock.js verify --all",
+    "locks:preflight": "node src/cli/lock.js preflight",
     "gravitas": "python tools/gravitas/gravitas_cli.py",
     "gravitas:decide": "python tools/gravitas/gravitas_cli.py decide",
     "gravitas:verify": "python tools/gravitas/gravitas_cli.py verify"

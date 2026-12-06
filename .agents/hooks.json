@@ -1,0 +1,37 @@
+{
+  "anti-overwrite-lock-guard": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "node ../src/cli/lock-hook.js",
+        "timeout": 10
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "node ../src/cli/lock-hook.js",
+        "timeout": 10
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "edit_file|write_file|replace_file_content|multi_replace_file_content|write_to_file|run_command|Edit|Write|Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ../src/cli/lock-hook.js",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "node ../src/cli/lock-hook.js",
+        "timeout": 20
+      }
+    ]
+  }
+}
