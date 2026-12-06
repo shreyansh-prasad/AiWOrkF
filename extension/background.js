@@ -666,21 +666,27 @@ async function handleConsultation(consultation) {
     }
     remoteBgTrace(`[${provider}] Dispatch finished for ${consultation.id}: success=${!!(result && result.success)} error=${(result && result.error) || 'none'}`);
 
-    // Recover once cleanly from server-side transient errors (e.g., empty_response / "Sorry, something went wrong" / "I'm having a hard time")
-    const isRetryableServerTransient = Boolean(
-      result &&
-      result.transientError &&
-      !result.rotated &&
-      !result.rateLimited &&
-      !result.modelNotFound &&
-      result.errorClass !== 'captcha_gated' &&
-      result.errorClass !== 'auth_required' &&
-      !/browser_send_failed|no_send_button|safety timeout|stream stalled/i.test(result.error || '')
+    // Recover cleanly from server-side transient errors (up to 2 fast spaced retries for empty_response / banner errors; 1 retry for stream stalls)
+    const dispatchStartMs = Date.now();
+    let serverRetries = 0;
+    const isRetryableTransient = (res) => Boolean(
+      res &&
+      res.transientError &&
+      !res.rotated &&
+      !res.rateLimited &&
+      !res.modelNotFound &&
+      res.errorClass !== 'captcha_gated' &&
+      res.errorClass !== 'auth_required' &&
+      !/browser_send_failed|no_send_button|safety timeout/i.test(res.error || '')
     );
-    if (isRetryableServerTransient) {
-      const retryUrl = isContinue && targetChatUrl ? targetChatUrl : cfg.newUrl;
-      const retryWaitMs = isContinue ? 7500 : 5000;
-      remoteBgTrace(`[${provider}] Transient server error (${result.error}); waiting ${retryWaitMs}ms and retrying once (${retryUrl})`);
+    while (isRetryableTransient(result)) {
+      const wasStall = /stream stalled/i.test(result.error || '');
+      const allowedRetries = wasStall ? 1 : 2;
+      if (serverRetries >= allowedRetries || (Date.now() - dispatchStartMs) > 150000) break;
+      serverRetries++;
+      const retryUrl = isContinue && (result.chatUrl || targetChatUrl) ? (result.chatUrl || targetChatUrl) : cfg.newUrl;
+      const retryWaitMs = isContinue ? 7000 : (serverRetries === 1 ? 6000 : 8000);
+      remoteBgTrace(`[${provider}] Transient server error (${result.error}); waiting ${retryWaitMs}ms for retry #${serverRetries} (${retryUrl})`);
       await new Promise(r => setTimeout(r, retryWaitMs));
       if (providerTab.id != null && chrome.tabs && typeof chrome.tabs.update === 'function') {
         await chrome.tabs.update(providerTab.id, { url: retryUrl }).catch(() => {});
@@ -694,13 +700,20 @@ async function handleConsultation(consultation) {
       if (provider === 'gemini') lane.lastDispatchAt = Date.now();
       result = await dispatchToProviderTab(
         providerTab.id,
-        { ...consultation, forceNewChat: !isContinue, continueChat: isContinue, chatUrl: isContinue ? targetChatUrl : undefined },
+        {
+          ...consultation,
+          forceNewChat: !isContinue,
+          continueChat: isContinue,
+          chatUrl: isContinue ? retryUrl : undefined,
+          retryAfterStall: wasStall,
+          expectedPriorCount: typeof result.initialCount === 'number' ? result.initialCount : undefined
+        },
         cfg.scriptFile
       );
       if (provider === 'gemini' && !(result && /browser_send_failed|no_send_button/i.test(result.error || '')) && !(result && result.modelNotFound)) {
         lane.lastCompletedAt = Date.now();
       }
-      remoteBgTrace(`[${provider}] Retry finished for ${consultation.id}: success=${!!(result && result.success)} error=${(result && result.error) || 'none'}`);
+      remoteBgTrace(`[${provider}] Retry #${serverRetries} finished for ${consultation.id}: success=${!!(result && result.success)} error=${(result && result.error) || 'none'}`);
     }
 
     let rotationCount = 0;
@@ -1217,6 +1230,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     }
     const winId = sender?.tab?.windowId;
     (async () => {
+      await chrome.tabs.update(tabId, { active: true });
       let winState = 'unknown';
       let winFocused = false;
       if (winId != null && chrome.windows?.get && chrome.windows?.update) {
@@ -1232,7 +1246,6 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           winFocused = Boolean(updatedWin?.focused);
         } catch {}
       }
-      await chrome.tabs.update(tabId, { active: true });
       sendResponse({ ok: true, tabId, winState, winFocused });
     })().catch((err) => sendResponse({ ok: false, error: err && err.message }));
     return true;

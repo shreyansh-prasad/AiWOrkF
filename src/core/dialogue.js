@@ -508,6 +508,8 @@ export async function runInteractiveDialogue(options = {}) {
   let lastThreadId = null;
   let lastChatUrl = null;
   let combinedResponseText = '';
+  let lastTurnWasCustomFollowUp = false;
+  let lastCombinedAnalysis = null;
 
   for (let turnIdx = 1; turnIdx <= safeMaxTurns; turnIdx++) {
     let outcome;
@@ -608,6 +610,17 @@ export async function runInteractiveDialogue(options = {}) {
     }
 
     combinedResponseText = stitchContinuedResponse(combinedResponseText, replyText);
+    const combinedAnalysis = turnIdx > 1
+      ? analyzePeerResponse({
+          provider: normProv,
+          responseText: combinedResponseText,
+          goal: effectiveGoal,
+          deliverable,
+          mode,
+          chatUrl: lastChatUrl
+        })
+      : analysis;
+    lastCombinedAnalysis = combinedAnalysis;
 
     if (analysis.outcomeClass === 'NEEDS_CLARIFICATION') {
       if (typeof onClarification === 'function' && turnIdx < safeMaxTurns) {
@@ -621,6 +634,7 @@ export async function runInteractiveDialogue(options = {}) {
           chatUrl: lastChatUrl
         });
         if (answerText && String(answerText).trim()) {
+          lastTurnWasCustomFollowUp = false;
           currentPrompt = compileClarificationReply({
             consultationId: lastConsultationId,
             userReply: String(answerText).trim(),
@@ -650,11 +664,19 @@ export async function runInteractiveDialogue(options = {}) {
       };
     }
 
-    if (analysis.outcomeClass === 'INCOMPLETE_OR_SHALLOW' && autoFollowUp && turnIdx < safeMaxTurns) {
+    const hasStructuralTruncation = Array.isArray(analysis.reasons) && analysis.reasons.some(r => r.startsWith('unclosed_'));
+    if (
+      analysis.outcomeClass === 'INCOMPLETE_OR_SHALLOW' &&
+      combinedAnalysis.outcomeClass === 'INCOMPLETE_OR_SHALLOW' &&
+      (!lastTurnWasCustomFollowUp || hasStructuralTruncation) &&
+      autoFollowUp &&
+      turnIdx < safeMaxTurns
+    ) {
+      lastTurnWasCustomFollowUp = false;
       const nextFollowUp = buildReactiveFollowUpPrompt({
         provider: normProv,
         previousResponse: replyText,
-        analysis,
+        analysis: combinedAnalysis,
         goal: effectiveGoal,
         deliverable
       });
@@ -684,6 +706,7 @@ export async function runInteractiveDialogue(options = {}) {
         const sig = crypto.createHash('sha256').update(nextText).digest('hex');
         if (!seenFollowUpHashes.has(sig)) {
           seenFollowUpHashes.add(sig);
+          lastTurnWasCustomFollowUp = true;
           currentPrompt = nextText;
           continue;
         }
@@ -694,13 +717,13 @@ export async function runInteractiveDialogue(options = {}) {
   }
 
   const finalTurn = turns[turns.length - 1];
-  const finalAnalysis = finalTurn?.analysis;
+  const finalAnalysis = lastCombinedAnalysis || finalTurn?.analysis;
   const alerts = [];
   if (finalAnalysis?.health?.alert) alerts.push(finalAnalysis.health.alert);
 
   return {
     ok: true,
-    status: finalAnalysis?.outcomeClass === 'INCOMPLETE_OR_SHALLOW' ? 'INCOMPLETE_RESPONSE' : 'DONE',
+    status: finalAnalysis?.outcomeClass === 'INCOMPLETE_OR_SHALLOW' && !lastTurnWasCustomFollowUp ? 'INCOMPLETE_RESPONSE' : 'DONE',
     needsClarification: false,
     provider: normProv,
     turnsUsed: turns.length,

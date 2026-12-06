@@ -892,6 +892,7 @@ async function waitForGeminiResponse(initialCount, timeoutMs = 240000, expectedS
         activeGeminiExecutionState.lastProgressAt = Date.now();
       }
 
+      let latestHasToolbar = false;
       const responses = getGeminiResponses();
       if (responses.length > initialCount) {
         const latest = responses[responses.length - 1];
@@ -913,6 +914,7 @@ async function waitForGeminiResponse(initialCount, timeoutMs = 240000, expectedS
         }
 
         const hasToolbar = hasCompleteGeminiActionToolbar(latest);
+        latestHasToolbar = hasToolbar;
         // On Gemini, the Send button disappears while Stop is active; absent sendBtn does NOT mean idle.
         const isIdleSendPresent = !!(sendBtn && !sendBtn.disabled && sendBtn.getAttribute('aria-disabled') !== 'true');
         const isDictatePresentNow = Boolean(queryFirstVisible(['button[aria-label*="Dictate" i]', 'button[aria-label*="Microphone" i]']));
@@ -1037,7 +1039,9 @@ async function waitForGeminiResponse(initialCount, timeoutMs = 240000, expectedS
           try { pointerClick(answerNowBtn); answerNowBtn.click(); } catch {}
         }
       }
-      if (stopBtn && !findAnswerNowBtn() && hasStarted && elapsedMs >= thinkBudgetMs + 60000 && (Date.now() - lastTextChangeAt) >= 90000 && lastText.length < 200) {
+      const partialStalled = lastText.length > 0 && !latestHasToolbar && (Date.now() - lastTextChangeAt) >= 55000 && elapsedMs >= 65000;
+      const fullThinkStalled = elapsedMs >= thinkBudgetMs + 60000 && (Date.now() - lastTextChangeAt) >= 90000 && lastText.length < 200;
+      if (stopBtn && !findAnswerNowBtn() && hasStarted && (partialStalled || fullThinkStalled)) {
         remoteTrace(`Gemini Neon stream stalled (${Math.round(elapsedMs / 1000)}s elapsed, ${(Date.now() - lastTextChangeAt)}ms since progress, lastLen=${lastText.length}); failing cleanly.`);
         return {
           success: false,
@@ -1045,6 +1049,7 @@ async function waitForGeminiResponse(initialCount, timeoutMs = 240000, expectedS
           errorClass: 'timeout',
           error: `Gemini Neon stream stalled mid-response (${Math.round(elapsedMs / 1000)}s)`,
           responseText: lastText,
+          initialCount,
           chatUrl: observedChatUrl || window.location.href
         };
       }
@@ -1441,6 +1446,20 @@ async function executeGeminiConsultation(consultation) {
     }
 
     const initialCount = getGeminiResponses().length;
+    if (isContinue && consultation.retryAfterStall && typeof consultation.expectedPriorCount === 'number' && initialCount > consultation.expectedPriorCount) {
+      const reloadedResponses = getGeminiResponses();
+      const latestReloaded = reloadedResponses[reloadedResponses.length - 1];
+      const reloadedTxt = extractGeminiAnswerText(latestReloaded);
+      if (hasCompleteGeminiActionToolbar(latestReloaded) && reloadedTxt.length >= 160 && !classifyGeminiErrorText(reloadedTxt).isError) {
+        remoteTrace(`Recovered already-completed Turn-2 response after reload (len=${reloadedTxt.length}, resp=${initialCount}/${consultation.expectedPriorCount})`);
+        return {
+          success: true,
+          responseText: reloadedTxt,
+          chatUrl: window.location.href,
+          observedModel: modelCheck.selected || modelCheck.usedFallbackModel || targetModel
+        };
+      }
+    }
     if (typeof document !== 'undefined' && document.visibilityState !== 'visible' && typeof chrome !== 'undefined' && chrome.runtime && typeof chrome.runtime.sendMessage === 'function') {
       const actRes = await new Promise((resolve) => {
         try { chrome.runtime.sendMessage({ type: 'ACTIVATE_WORKER_TAB' }, (r) => resolve(r || {})); } catch { resolve({}); }

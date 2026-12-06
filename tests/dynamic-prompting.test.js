@@ -701,4 +701,44 @@ test('Dynamic Prompting, Two-Way Clarity Loop, and Gemini/Claude Reliability', a
     vm.runInContext(geminiCode, ctx);
     assert.strictEqual(ctx.stripZeroWidthText('\u200b- Objective\n\uFEFF- Next\u200d'), '- Objective\n- Next');
   });
+
+  await t.test('11. runInteractiveDialogue does not re-trigger Turn-1 section rubric after custom followUpPlanner Turn 2 completes', async () => {
+    let callIdx = 0;
+    const res = await runInteractiveDialogue({
+      provider: 'gemini',
+      goal: 'Explain two topics: (1) Lease Fencing, (2) Jitter Backoff.',
+      deliverable: 'Provide sections 1 and 2.',
+      maxTurns: 3,
+      ensureDaemonFn: async () => ({ running: true }),
+      followUpPlanner: async ({ turn }) => (turn === 1 ? 'Now give a 3-line SQL WHERE clause.' : null),
+      askFn: async () => {
+        callIdx++;
+        if (callIdx === 1) {
+          return {
+            success: true,
+            status: 'DONE',
+            provider: 'gemini',
+            consultationId: 'c_fp_1',
+            threadId: 'gemini:fp_1',
+            chatUrl: 'https://gemini.google.com/app/fp_1',
+            responseText: '1. Lease Fencing\nFencing uses monotonic tokens.\n\n2. Jitter Backoff\nDecorrelated jitter spreads retries cleanly.'
+          };
+        }
+        return {
+          success: true,
+          status: 'DONE',
+          provider: 'gemini',
+          consultationId: 'c_fp_2',
+          threadId: 'gemini:fp_1',
+          chatUrl: 'https://gemini.google.com/app/fp_1',
+          responseText: "UPDATE jobs SET status = 'completed' WHERE id = ? AND lease_token = ?;"
+        };
+      }
+    });
+    assert.strictEqual(res.ok, true);
+    assert.strictEqual(res.status, 'DONE');
+    assert.strictEqual(res.turnsUsed, 2, 'Must stop after Turn 2 custom follow-up rather than repeating Turn-1 rubric in Turn 3');
+    assert.ok(res.responseText.includes('Jitter Backoff'));
+    assert.ok(res.responseText.includes('lease_token'));
+  });
 });
