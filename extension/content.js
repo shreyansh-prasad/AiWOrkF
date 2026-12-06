@@ -146,12 +146,18 @@ function closeMenus() {
  * Finds the model/effort button at the bottom of Claude's chat box
  */
 function findModelButton() {
-  const allButtons = Array.from(document.querySelectorAll('button, [role="button"]'));
-  
-  // 1. Match button with "Sonnet"
+  const scope = document.querySelector('fieldset, form') || document;
+  const scopedButtons = Array.from(scope.querySelectorAll('button, [role="button"]')).filter(isElementVisible);
+  const allButtons = scopedButtons.length > 0
+    ? scopedButtons.concat(Array.from(document.querySelectorAll('button, [role="button"]')).filter(isElementVisible))
+    : Array.from(document.querySelectorAll('button, [role="button"]')).filter(isElementVisible);
+
+  // 1. Match explicit model selector or button with "Sonnet"
   const match = allButtons.find(b => {
     const t = (b.innerText || '').toLowerCase();
-    return t.includes('sonnet') && !t.includes('upgrade');
+    const tid = (b.getAttribute('data-testid') || '').toLowerCase();
+    const aria = (b.getAttribute('aria-label') || '').toLowerCase();
+    return (t.includes('sonnet') || tid.includes('model') || aria.includes('model')) && !t.includes('upgrade');
   });
   if (match) return match;
 
@@ -232,29 +238,19 @@ function findSubmenuOption(targetLevel) {
 async function switchClaudeEffortLevel(targetLevel = 'extra') {
   targetLevel = targetLevel.toLowerCase().trim();
   const btn = findModelButton();
-  if (!btn) return false;
+  if (!btn) {
+    remoteTraceClaude(`switchClaudeEffortLevel("${targetLevel}"): model button NOT found`);
+    return false;
+  }
 
-  const currentText = (btn.innerText || '').toLowerCase().trim();
-  if (currentText.includes(`· ${targetLevel}`) || currentText.endsWith(targetLevel)) {
+  const currentText = (btn.innerText || '').replace(/\s+/g, ' ').toLowerCase().trim();
+  if (currentText.includes(`· ${targetLevel}`) || currentText.endsWith(` ${targetLevel}`) || currentText === targetLevel) {
     console.log(`[AI Brain Bridge] Model is already set to ${targetLevel}.`);
     return true; // Already on target level, nothing to do
   }
 
   console.log(`[AI Brain Bridge] Switching model from "${currentText}" to Sonnet 5.5 ${targetLevel}...`);
 
-  // Step 1: Open model menu reactively
-  fullClick(btn);
-  const effortRow = await waitForCondition(() => findEffortRow(), 1500, 25);
-  if (!effortRow) {
-    console.log('[AI Brain Bridge] Effort row not found in menu.');
-    closeMenus();
-    return false;
-  }
-
-  // Step 2: Trigger submenu opening reactively
-  console.log('[AI Brain Bridge] Triggering Effort submenu...');
-  triggerSubmenu(effortRow);
-  pressKey(effortRow, 'ArrowRight', 'ArrowRight', 39);
   const findBestEffortOption = () => {
     const exact = findSubmenuOption(targetLevel);
     if (exact) return { opt: exact, actualLevel: targetLevel };
@@ -266,37 +262,78 @@ async function switchClaudeEffortLevel(targetLevel = 'extra') {
     }
     return null;
   };
-  let resolvedChoice = await waitForCondition(findBestEffortOption, 600, 25);
-  if (!resolvedChoice) {
-    fullClick(effortRow);
-    resolvedChoice = await waitForCondition(findBestEffortOption, 1000, 25);
+
+  // Step 1: Open model menu reactively (with native click fallback for Radix triggers)
+  fullClick(btn);
+  let directChoice = await waitForCondition(() => (findEffortRow() ? 'ROW' : (findBestEffortOption() ? 'DIRECT' : null)), 800, 25);
+  if (!directChoice) {
+    try { btn.click(); } catch {}
+    await sleep(150);
+    directChoice = await waitForCondition(() => (findEffortRow() ? 'ROW' : (findBestEffortOption() ? 'DIRECT' : null)), 800, 25);
   }
+
+  let resolvedChoice = directChoice === 'DIRECT' ? findBestEffortOption() : null;
+  if (!resolvedChoice) {
+    const effortRow = findEffortRow();
+    if (!effortRow) {
+      const visibleItems = Array.from(document.querySelectorAll('[role="menu"] *, [data-radix-popper-content-wrapper] *, [role="menuitem"], [role="option"], [role="radio"]'))
+        .filter(el => isElementVisible(el) && el.children.length <= 2)
+        .map(el => (el.innerText || '').replace(/\s+/g, ' ').trim())
+        .filter(Boolean)
+        .slice(0, 12);
+      remoteTraceClaude(`Effort row/options not found (btn="${currentText}", items=${JSON.stringify(visibleItems)})`);
+      closeMenus();
+      return false;
+    }
+
+    // Step 2: Trigger submenu opening reactively
+    console.log('[AI Brain Bridge] Triggering Effort submenu...');
+    triggerSubmenu(effortRow);
+    pressKey(effortRow, 'ArrowRight', 'ArrowRight', 39);
+    resolvedChoice = await waitForCondition(findBestEffortOption, 600, 25);
+    if (!resolvedChoice) {
+      fullClick(effortRow);
+      resolvedChoice = await waitForCondition(findBestEffortOption, 1000, 25);
+    }
+  }
+
   const targetOption = resolvedChoice ? resolvedChoice.opt : null;
   const effectiveLevel = resolvedChoice ? resolvedChoice.actualLevel : targetLevel;
   if (effectiveLevel !== targetLevel) {
     remoteTraceClaude(`Effort fallback applied: ${targetLevel} -> ${effectiveLevel}`);
   }
 
-  // Step 3: Find and click target option immediately
+  // Step 3: Find and click target option cleanly, giving Radix time to commit selection
   if (targetOption) {
-    console.log(`[AI Brain Bridge] Selecting "${targetOption.innerText.trim()}"...`);
+    console.log(`[AI Brain Bridge] Selecting "${(targetOption.innerText || '').trim()}"...`);
     fullClick(targetOption);
+    await sleep(200);
+    const midBtn = findModelButton();
+    const midText = midBtn ? (midBtn.innerText || '').replace(/\s+/g, ' ').trim().toLowerCase() : '';
+    if (!midText.includes(effectiveLevel)) {
+      try { targetOption.click(); } catch {}
+      await sleep(180);
+    }
   } else {
-    console.log(`[AI Brain Bridge] Option for "${targetLevel}" not found.`);
+    remoteTraceClaude(`Effort option "${targetLevel}" not found in submenu/popover`);
   }
 
-  // Step 4: Close menus
-  closeMenus();
-  await sleep(100);
+  // Step 4: Only send Escape if menu overlay stayed open
+  if (typeof document !== 'undefined' && document.querySelector('[role="menu"][data-state="open"], [role="menu"]')) {
+    closeMenus();
+    await sleep(120);
+  }
 
   // Verify
-  const afterBtn = findModelButton();
-  const afterText = afterBtn ? (afterBtn.innerText || '').toLowerCase() : '';
-  const success = afterText.includes(effectiveLevel) || (Boolean(targetOption) && afterText.length > 0);
-  console.log(`[AI Brain Bridge] Switch result: ${success ? 'SUCCESS' : 'PENDING'} (Button: "${afterText}")`);
-  if (!afterText.includes(effectiveLevel)) {
-    remoteTraceClaude(`Effort switch pending: target=${effectiveLevel} foundOpt=${Boolean(targetOption)} btn="${afterText}"`);
+  let afterBtn = findModelButton();
+  let afterText = afterBtn ? (afterBtn.innerText || '').replace(/\s+/g, ' ').trim().toLowerCase() : '';
+  if (!afterText.includes(effectiveLevel) && targetOption) {
+    await sleep(200);
+    afterBtn = findModelButton();
+    afterText = afterBtn ? (afterBtn.innerText || '').replace(/\s+/g, ' ').trim().toLowerCase() : '';
   }
+  const success = afterText.includes(effectiveLevel) || (Boolean(targetOption) && afterText.length > 0);
+  remoteTraceClaude(`Effort switch ${success ? 'OK' : 'UNVERIFIED'}: target=${effectiveLevel} foundOpt=${Boolean(targetOption)} btnBefore="${currentText}" btnAfter="${afterText}"`);
   return success;
 }
 
@@ -975,8 +1012,10 @@ async function executeConsultation(consultation) {
   }
 
   // Step 2: Automatically ensure required effort before sending
-  const targetLevel = (consultation.reasoningEffort || 'low').toLowerCase();
-  await switchClaudeEffortLevel(targetLevel);
+  const targetLevel = (consultation.reasoningEffort || 'medium').toLowerCase();
+  const effortSwitched = await switchClaudeEffortLevel(targetLevel);
+  const modelBtnAfterSwitch = findModelButton();
+  const observedModelLabel = modelBtnAfterSwitch ? (modelBtnAfterSwitch.innerText || '').replace(/\s+/g, ' ').trim() : null;
 
   const editor = await waitForElement([
     'div.ProseMirror[contenteditable="true"]',
@@ -1175,6 +1214,13 @@ Reply with exactly one block, wrapped in a four-backtick xml fence:
       console.warn('[AI Brain Bridge] Group sync warning:', e.message);
       result.groupResult = { success: false, groupPending: true, reason: e.message };
     }
+  }
+
+  if (result && result.success && !result.observedModel && observedModelLabel) {
+    result.observedModel = observedModelLabel;
+  }
+  if (result && result.success) {
+    result.effortSwitched = Boolean(effortSwitched);
   }
 
   return result;

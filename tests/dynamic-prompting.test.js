@@ -544,4 +544,87 @@ test('Dynamic Prompting, Two-Way Clarity Loop, and Gemini/Claude Reliability', a
     const pendingCount = db.prepare("SELECT count(*) as c FROM consultations WHERE status = 'READY_FOR_CLAUDE'").get().c;
     assert.strictEqual(pendingCount, 0, 'Must NOT enqueue orphan pending consultation while lane is in COOLDOWN');
   });
+
+  await t.test('9. Claude effort routing avoids hardcoded low baseline across runTask, consultDual, and /api/ask', async () => {
+    const seenPayloads = [];
+    const res = await runTask({
+      provider: 'claude',
+      mode: 'analysis',
+      goal: 'Audit race condition and lock safety across SQLite transactions.',
+      ensureDaemonFn: async () => ({ running: true }),
+      askFn: async (p) => {
+        seenPayloads.push(p);
+        return { success: true, status: 'DONE', provider: 'claude', consultationId: 'c_eff_1', responseText: 'Race condition and lock safety verified cleanly.' };
+      }
+    });
+    assert.strictEqual(res.ok, true);
+    assert.strictEqual(seenPayloads[0].effort, 'extra', 'Explicit provider=claude must still route race/lock tasks to Extra');
+
+    const dualPayloads = [];
+    await consultDual({
+      goal: 'Fix crash root cause in distributed lock retry loop.',
+      effort: 'high',
+      forceEffort: true,
+      ensureDaemonFn: async () => ({ running: true }),
+      askFn: async (p) => {
+        dualPayloads.push(p);
+        return { success: true, status: 'DONE', provider: p.provider, consultationId: `c_${p.provider}`, responseText: 'Root cause identified with concrete fix.' };
+      }
+    });
+    assert.strictEqual(dualPayloads.find(p => p.provider === 'claude').effort, 'high', 'consultDual must forward explicit effort');
+
+    const dbPath = path.join(os.tmpdir(), `bk_eff_api_${Date.now()}.db`);
+    initDatabase(dbPath);
+    const server = new RemoteMCPServer({ host: '127.0.0.1', port: 4168 });
+    const ac = new AbortController();
+    let dispatchedJob = null;
+    try {
+      await server.start();
+      const workerLoop = (async () => {
+        while (!ac.signal.aborted) {
+          const p = await (await fetch('http://127.0.0.1:4168/api/pending')).json();
+          if (p.pending && p.consultation) {
+            dispatchedJob = p.consultation;
+            const cl = await (await fetch('http://127.0.0.1:4168/api/claim', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ consultationId: p.consultation.id, agentName: 'eff_worker' })
+            })).json();
+            await fetch('http://127.0.0.1:4168/api/respond', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                consultationId: p.consultation.id,
+                leaseToken: cl.leaseToken,
+                responseText: 'Race audit complete cleanly with verified transaction ordering.'
+              })
+            });
+            break;
+          }
+          await new Promise(r => setTimeout(r, 20));
+        }
+      })();
+
+      const askRes = await fetch('http://127.0.0.1:4168/api/ask', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          provider: 'claude',
+          mode: 'analysis',
+          noBridge: true,
+          question: 'Audit deadlock and race condition handling in transaction locks.'
+        })
+      });
+      assert.strictEqual(askRes.status, 200);
+      await workerLoop;
+      assert.strictEqual(dispatchedJob.reasoningEffort, 'extra', '/api/ask must route Claude via routeEffort instead of hardcoding low');
+    } finally {
+      ac.abort();
+      await server.stop();
+      closeDatabase();
+      for (const s of ['', '-shm', '-wal']) {
+        try { fs.unlinkSync(`${dbPath}${s}`); } catch {}
+      }
+    }
+  });
 });

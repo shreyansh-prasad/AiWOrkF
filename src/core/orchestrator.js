@@ -10,7 +10,7 @@ import { compileContext, formatContext, estimateTokens } from './context-compile
 import { compileMasterEnvelope, compilePeerPrompt, compileRepairPrompt, injectInteractiveBridgeHint, lintPeerPrompt } from './prompt-compiler.js';
 import { parseModelResult, validateAndApplyEdits, commitEditsToDisk } from './edit-validator.js';
 import { packFullRepoForBudget } from './repo-explorer.js';
-import { routeNeonEffort, selectEscalationStep } from './effort-router.js';
+import { routeEffort, routeNeonEffort, selectEscalationStep } from './effort-router.js';
 import { selectQuotaAwarePlan } from './quota-router.js';
 import { initDatabase } from '../storage/db.js';
 import { recordFailureEpisode, retrieveRelevantEpisodes } from '../storage/fts.js';
@@ -454,6 +454,33 @@ export async function consultDual(options = {}) {
       promptText = injectInteractiveBridgeHint(promptText, { turnIndex: 1, noBridge, provider: prov });
     }
     const effectiveRole = options.role || (mode === 'review' ? 'verifier' : 'author');
+    const provEstTokens = estimateTokens(promptText);
+    const provBaselineEffort = options.effort
+      ? String(options.effort).toLowerCase()
+      : (prov === 'gemini'
+          ? routeNeonEffort({
+              text: targetGoal,
+              filesTouched: files.length || compiledFiles.length || 1,
+              estimatedTokens: provEstTokens,
+              mode,
+              hasOracle: mode === 'edit'
+            }).toLowerCase()
+          : routeEffort({
+              text: targetGoal,
+              filesTouched: files.length || compiledFiles.length || 1,
+              hasOracle: mode === 'edit'
+            }).toLowerCase());
+    const provQuotaPlan = (!options.forceEffort && activeQuotaStates && (activeQuotaStates.claude?.quota || activeQuotaStates.gemini?.quota))
+      ? selectQuotaAwarePlan({
+          provider: prov,
+          idealEffort: provBaselineEffort,
+          estimatedTokens: provEstTokens,
+          claudeQuota: activeQuotaStates.claude?.quota || null,
+          geminiQuota: activeQuotaStates.gemini?.quota || null,
+          allowProviderFailover: false
+        })
+      : null;
+    const provResolvedEffort = (provQuotaPlan && !options.forceEffort) ? provQuotaPlan.effort : provBaselineEffort;
     const firstTurn = await dispatch({
       question: promptText,
       provider: prov,
@@ -471,7 +498,9 @@ export async function consultDual(options = {}) {
       includeTree: Boolean(options.includeTree) && !fullRepo,
       repoRoot,
       filesTouched: files.length,
-      modelPreference: prov === 'gemini' ? 'Neon' : undefined
+      effort: provResolvedEffort,
+      forceEffort: Boolean(options.forceEffort),
+      modelPreference: prov === 'gemini' ? (provQuotaPlan?.modelPreference || 'Neon') : undefined
     });
 
     let combinedText = firstTurn?.responseText || '';
@@ -516,7 +545,9 @@ export async function consultDual(options = {}) {
         includeTree: false,
         repoRoot,
         filesTouched: files.length,
-        modelPreference: prov === 'gemini' ? 'Neon' : undefined
+        effort: provResolvedEffort,
+        forceEffort: Boolean(options.forceEffort),
+        modelPreference: prov === 'gemini' ? (provQuotaPlan?.modelPreference || 'Neon') : undefined
       });
       if (!nextTurn || nextTurn.success === false) break;
       turnsUsed++;
@@ -675,14 +706,25 @@ export async function runTask(options = {}) {
   });
   let currentProvider = routed.provider;
 
+  const computeClaudeBaseline = () => {
+    if (routed.advice?.effort && routed.advice.effort !== 'neon') {
+      return routed.advice.effort;
+    }
+    return routeEffort({
+      text: effectiveGoal,
+      filesTouched: files.length || 1,
+      hasOracle: mode === 'edit'
+    }).toLowerCase();
+  };
+
   const activeQuotaStates = options.quotaStates || options.quotaLanes || (!askFn ? await fetchLiveQuotaStates(daemonPort) : null);
   let quotaPlan = null;
   if (!resumeConsultationId && !options.forceEffort && activeQuotaStates && (activeQuotaStates.claude?.quota || activeQuotaStates.gemini?.quota)) {
     const baselineEffort = explicitEffort
       ? String(explicitEffort).toLowerCase()
       : (currentProvider === 'gemini'
-          ? routeNeonEffort({ text: effectiveGoal, filesTouched: files.length, estimatedTokens: estimateTokens(effectiveGoal), mode }).toLowerCase()
-          : (routed.advice?.effort || 'low'));
+          ? routeNeonEffort({ text: effectiveGoal, filesTouched: files.length, estimatedTokens: estimateTokens(effectiveGoal), mode, hasOracle: mode === 'edit' }).toLowerCase()
+          : computeClaudeBaseline());
     quotaPlan = selectQuotaAwarePlan({
       provider: currentProvider,
       idealEffort: baselineEffort,
@@ -763,10 +805,10 @@ export async function runTask(options = {}) {
   const resolvedEffort = (quotaPlan && !options.forceEffort)
     ? quotaPlan.effort
     : (explicitEffort
-        ? explicitEffort
+        ? String(explicitEffort).toLowerCase()
         : (currentProvider === 'gemini'
-            ? routeNeonEffort({ text: question, filesTouched: files.length, estimatedTokens, mode }).toLowerCase()
-            : (routed.advice?.effort || 'low')));
+            ? routeNeonEffort({ text: effectiveGoal, filesTouched: files.length, estimatedTokens, mode, hasOracle: mode === 'edit' }).toLowerCase()
+            : computeClaudeBaseline()));
   const resolvedModelPref = options.modelPreference || quotaPlan?.modelPreference || (currentProvider === 'gemini' ? 'Neon' : undefined);
   const shouldForceNewChat = Boolean(forceNewChat || quotaPlan?.recommendNewChat);
 
@@ -789,8 +831,8 @@ export async function runTask(options = {}) {
     const parallelProviders = ['claude', 'gemini'];
     const requests = parallelProviders.map(async (p) => {
       const pEffort = explicitEffort || (p === 'gemini'
-        ? routeNeonEffort({ text: effectiveGoal, filesTouched: files.length, estimatedTokens, mode }).toLowerCase()
-        : (routed.advice?.effort || 'low'));
+        ? routeNeonEffort({ text: effectiveGoal, filesTouched: files.length, estimatedTokens, mode, hasOracle: mode === 'edit' }).toLowerCase()
+        : computeClaudeBaseline());
       const res = await dispatch({
         question: compiledPrompt,
         provider: p,

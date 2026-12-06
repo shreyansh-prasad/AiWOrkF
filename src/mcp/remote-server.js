@@ -18,6 +18,7 @@ import { discoverProjects, createInboundHandoff, listInboundHandoffs, DEFAULT_PR
 import { WebSocketHub } from './ws-hub.js';
 
 let extensionNeedsReload = false;
+const recentExtensionTraces = [];
 
 // Query deduplication cache to prevent re-prompting same questions (5-min TTL)
 export const recentQueryCache = new Map();
@@ -325,6 +326,11 @@ export class RemoteMCPServer {
         return;
       }
 
+      if (req.method === 'GET' && urlPath === '/api/traces') {
+        sendJson(200, { ok: true, traces: recentExtensionTraces.slice(-50) });
+        return;
+      }
+
       if (req.method === 'POST' && urlPath === '/api/trigger-reload') {
         extensionNeedsReload = true;
         sendJson(200, { success: true, message: 'Extension reload signal queued' });
@@ -355,6 +361,15 @@ export class RemoteMCPServer {
         req.on('end', async () => {
           try {
             const data = body ? JSON.parse(body) : {};
+
+            if (urlPath === '/api/log') {
+              if (data && data.msg) {
+                recentExtensionTraces.push({ ts: new Date().toISOString(), msg: String(data.msg).slice(0, 400) });
+                if (recentExtensionTraces.length > 100) recentExtensionTraces.shift();
+              }
+              sendJson(200, { ok: true });
+              return;
+            }
 
             if (urlPath === '/api/claim') {
               const { consultationId, agentName } = data;
@@ -634,17 +649,27 @@ export class RemoteMCPServer {
                 : requestedAuto;
 
               let quotaPlan = null;
+              const computeDefaultEffort = () => (normProvider === 'gemini'
+                ? routeNeonEffort({
+                    text: question,
+                    filesTouched: data.filesTouched || 1,
+                    estimatedTokens: estPromptTokens,
+                    mode: resolvedMode,
+                    ambiguous: Boolean(data.ambiguous),
+                    irreversible: Boolean(data.irreversible),
+                    hasOracle: data.hasOracle !== undefined ? Boolean(data.hasOracle) : (resolvedMode === 'edit')
+                  }).toLowerCase()
+                : routeEffort({
+                    text: question,
+                    filesTouched: data.filesTouched || 1,
+                    ambiguous: Boolean(data.ambiguous),
+                    irreversible: Boolean(data.irreversible),
+                    hasOracle: data.hasOracle !== undefined ? Boolean(data.hasOracle) : (resolvedMode === 'edit')
+                  }).toLowerCase());
               if (!resumeConsultationId && !data.forceEffort) {
                 const baselineEffort = effort
                   ? String(effort).toLowerCase()
-                  : (normProvider === 'gemini'
-                      ? routeNeonEffort({
-                          text: question,
-                          filesTouched: data.filesTouched || 1,
-                          estimatedTokens: estPromptTokens,
-                          mode: resolvedMode
-                        }).toLowerCase()
-                      : 'low');
+                  : computeDefaultEffort();
                 quotaPlan = selectQuotaAwarePlan({
                   provider: normProvider,
                   idealEffort: baselineEffort,
@@ -752,10 +777,13 @@ export class RemoteMCPServer {
                     provider: normProvider
                   });
                 }
+                const parentIdealEffort = effort
+                  ? String(effort).toLowerCase()
+                  : (parentMeta.effort || parentSnap.reasoningEffort || computeDefaultEffort());
                 if (!data.forceEffort) {
                   quotaPlan = selectQuotaAwarePlan({
                     provider: normProvider,
-                    idealEffort: effort ? String(effort).toLowerCase() : 'low',
+                    idealEffort: parentIdealEffort,
                     estimatedTokens: estPromptTokens,
                     isCriticalFloor: Boolean(data.isCriticalFloor),
                     claudeQuota: laneStates.claude?.quota || null,
@@ -818,9 +846,18 @@ export class RemoteMCPServer {
                             text: currentQuestion,
                             filesTouched: data.filesTouched || 1,
                             estimatedTokens: data.estimatedTokens || Math.ceil(currentQuestion.length / 4),
-                            mode: resolvedMode
+                            mode: resolvedMode,
+                            ambiguous: Boolean(data.ambiguous),
+                            irreversible: Boolean(data.irreversible),
+                            hasOracle: data.hasOracle !== undefined ? Boolean(data.hasOracle) : (resolvedMode === 'edit')
                           }).toLowerCase()
-                        : 'low'));
+                        : routeEffort({
+                            text: currentQuestion,
+                            filesTouched: data.filesTouched || 1,
+                            ambiguous: Boolean(data.ambiguous),
+                            irreversible: Boolean(data.irreversible),
+                            hasOracle: data.hasOracle !== undefined ? Boolean(data.hasOracle) : (resolvedMode === 'edit')
+                          }).toLowerCase()));
               const resolvedModel = modelPreference || quotaPlan?.modelPreference || (normProvider === 'gemini' ? 'Neon' : undefined);
               const activeLaneCheck = getProviderLaneStates()[normProvider];
               const laneNowSec = Math.floor(Date.now() / 1000);

@@ -257,7 +257,9 @@ class AntigravityMCPServer {
               dual: { type: 'boolean', description: 'Query both Claude and Gemini (default true in MCP, false when single-provider desired)' },
               sessionKey: { type: 'string', description: 'Bind to persistent normal project chat thread across turns' },
               persist: { type: 'boolean', description: 'Force normal persistent chat' },
-              ephemeral: { type: 'boolean', description: 'Explicitly control incognito/temporary chat' }
+              ephemeral: { type: 'boolean', description: 'Explicitly control incognito/temporary chat' },
+              effort: { type: 'string', description: 'Optional effort level override (low | medium | high | extra | max)' },
+              forceEffort: { type: 'boolean', description: 'Bypass quota-aware effort step-down when true' }
             },
             required: ['question']
           }

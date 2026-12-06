@@ -459,6 +459,8 @@ export async function runInteractiveDialogue(options = {}) {
     sessionKey = null,
     persist = false,
     ephemeral,
+    effort = null,
+    forceEffort = false,
     repoRoot = process.cwd(),
     daemonPort = Number(process.env.AI_BRAIN_PORT || 4100),
     ensureDaemonFn = async () => ({ running: true }),
@@ -523,6 +525,8 @@ export async function runInteractiveDialogue(options = {}) {
         ephemeral,
         repoRoot,
         filesTouched: files.length,
+        effort: effort ? String(effort).toLowerCase() : undefined,
+        forceEffort: Boolean(forceEffort),
         modelPreference: normProv === 'gemini' ? 'Neon' : undefined
       });
     } catch (err) {
