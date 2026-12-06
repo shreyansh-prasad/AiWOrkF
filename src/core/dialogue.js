@@ -374,10 +374,10 @@ export function buildReactiveFollowUpPrompt({
       '',
       '# Targeted Follow-Up',
       'Continue in this same chat without repeating already-completed sections:',
-      ...gapLines.map(line => `- ${line}`),
+      ...gapLines.map((line, idx) => `${idx + 1}. ${line}`),
       '',
       '# Constraints',
-      '- Ask targeted clarifying questions back instead of guessing if any workspace file or constraint is unclear.'
+      '1. Ask clarifying questions if any workspace file or requirement remains unclear.'
     ].join('\n');
   }
 

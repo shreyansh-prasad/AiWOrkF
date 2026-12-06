@@ -646,9 +646,62 @@ async function handleConsultation(consultation) {
       consultation.modelPreference = `Sonnet 5.5 ${effort.charAt(0).toUpperCase() + effort.slice(1)}`;
     }
 
+    if (provider === 'gemini') {
+      const lastActivityAt = Math.max(lane.lastDispatchAt || 0, lane.lastCompletedAt || 0);
+      if (lastActivityAt > 0) {
+        const gapSinceLastGemini = Date.now() - lastActivityAt;
+        if (gapSinceLastGemini >= 0 && gapSinceLastGemini < 7500) {
+          const paceWait = Math.min(7500, 7500 - gapSinceLastGemini);
+          remoteBgTrace(`[gemini] Pacing ${paceWait}ms before dispatch to avoid burst rate limits`);
+          await new Promise(r => setTimeout(r, paceWait));
+        }
+      }
+      lane.lastDispatchAt = Date.now();
+    }
+
     remoteBgTrace(`[${provider}] Dispatching to tab ${providerTab.id} (Model=${consultation.modelPreference}, Effort=${effort})`);
     let result = await dispatchToProviderTab(providerTab.id, consultation, cfg.scriptFile);
+    if (provider === 'gemini' && !(result && /browser_send_failed|no_send_button/i.test(result.error || '')) && !(result && result.modelNotFound)) {
+      lane.lastCompletedAt = Date.now();
+    }
     remoteBgTrace(`[${provider}] Dispatch finished for ${consultation.id}: success=${!!(result && result.success)} error=${(result && result.error) || 'none'}`);
+
+    // Recover once cleanly from server-side transient errors (e.g., empty_response / "Sorry, something went wrong" / "I'm having a hard time")
+    const isRetryableServerTransient = Boolean(
+      result &&
+      result.transientError &&
+      !result.rotated &&
+      !result.rateLimited &&
+      !result.modelNotFound &&
+      result.errorClass !== 'captcha_gated' &&
+      result.errorClass !== 'auth_required' &&
+      !/browser_send_failed|no_send_button|safety timeout|stream stalled/i.test(result.error || '')
+    );
+    if (isRetryableServerTransient) {
+      const retryUrl = isContinue && targetChatUrl ? targetChatUrl : cfg.newUrl;
+      const retryWaitMs = isContinue ? 7500 : 5000;
+      remoteBgTrace(`[${provider}] Transient server error (${result.error}); waiting ${retryWaitMs}ms and retrying once (${retryUrl})`);
+      await new Promise(r => setTimeout(r, retryWaitMs));
+      if (providerTab.id != null && chrome.tabs && typeof chrome.tabs.update === 'function') {
+        await chrome.tabs.update(providerTab.id, { url: retryUrl }).catch(() => {});
+        await waitForTabComplete(providerTab.id);
+        for (let p = 0; p < 15; p++) {
+          const rePing = await sendTabMessageSafe(providerTab.id, { type: 'PING' }, 1500);
+          if (rePing && rePing.alive) break;
+          await new Promise(r => setTimeout(r, 250));
+        }
+      }
+      if (provider === 'gemini') lane.lastDispatchAt = Date.now();
+      result = await dispatchToProviderTab(
+        providerTab.id,
+        { ...consultation, forceNewChat: !isContinue, continueChat: isContinue, chatUrl: isContinue ? targetChatUrl : undefined },
+        cfg.scriptFile
+      );
+      if (provider === 'gemini' && !(result && /browser_send_failed|no_send_button/i.test(result.error || '')) && !(result && result.modelNotFound)) {
+        lane.lastCompletedAt = Date.now();
+      }
+      remoteBgTrace(`[${provider}] Retry finished for ${consultation.id}: success=${!!(result && result.success)} error=${(result && result.error) || 'none'}`);
+    }
 
     let rotationCount = 0;
     const visitedLabels = new Set();
@@ -792,6 +845,8 @@ async function handleConsultation(consultation) {
       console.warn(`[AI Brain Bridge] Consultation ${consultation.id} failed (${errorMsg}). Halting duplicate retries.`);
       attemptCounts.delete(consultation.id);
       if (/browser_send_failed|no_send_button/i.test(errorMsg)) {
+        lane.lastDispatchAt = 0;
+        lane.lastCompletedAt = 0;
         const failedTabId = providerTab && providerTab.id;
         if (workerTabIds[provider] === failedTabId || workerTabIds[provider] != null) {
           workerTabIds[provider] = null;
@@ -1162,16 +1217,23 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     }
     const winId = sender?.tab?.windowId;
     (async () => {
+      let winState = 'unknown';
+      let winFocused = false;
       if (winId != null && chrome.windows?.get && chrome.windows?.update) {
         try {
           const win = await chrome.windows.get(winId);
+          winState = win?.state || 'normal';
           if (win && win.state === 'minimized') {
-            await chrome.windows.update(winId, { state: 'normal', focused: false });
+            await chrome.windows.update(winId, { state: 'normal' });
+            await new Promise(r => setTimeout(r, 120));
           }
+          const updatedWin = await chrome.windows.update(winId, { focused: true, drawAttention: true });
+          winState = updatedWin?.state || winState;
+          winFocused = Boolean(updatedWin?.focused);
         } catch {}
       }
       await chrome.tabs.update(tabId, { active: true });
-      sendResponse({ ok: true, tabId });
+      sendResponse({ ok: true, tabId, winState, winFocused });
     })().catch((err) => sendResponse({ ok: false, error: err && err.message }));
     return true;
   } else if (msg.type === 'REPORT_PROVIDER_QUOTA' && msg.provider && msg.quota) {
@@ -1252,27 +1314,44 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
               target.dispatchEvent(new MouseEvent('mousedown', { ...pOpts, buttons: 1 }));
               target.dispatchEvent(new PointerEvent('pointerup', { ...pOpts, buttons: 0 }));
               target.dispatchEvent(new MouseEvent('mouseup', { ...pOpts, buttons: 0 }));
+              if (target !== btn) {
+                target.dispatchEvent(new MouseEvent('click', { ...pOpts, buttons: 0 }));
+              }
               btn.click();
-              return { ok: true, method: 'main_click_send', candidateCount: candidates.length };
+              return { ok: true, method: 'main_click_send', candidateCount: candidates.length, vis: document.visibilityState, focus: typeof document.hasFocus === 'function' ? document.hasFocus() : null };
             }
-            if (fireEnter()) return { ok: true, method: 'main_enter', candidateCount: candidates.length };
+            if (fireEnter()) return { ok: true, method: 'main_enter', candidateCount: candidates.length, vis: document.visibilityState, focus: typeof document.hasFocus === 'function' ? document.hasFocus() : null };
             return { ok: false, error: 'no_send_button', candidateCount: candidates.length };
           }
           if (pasteMode === 'inline_paste') {
-            dt.setData('text/plain', payloadText);
+            const cleanPayload = String(payloadText || '').replace(/[\u200B-\u200D\uFEFF]/g, '');
+            dt.setData('text/plain', cleanPayload);
             if (ed) {
               ed.focus();
-              if ((ed.innerText || '').trim().length > 0) {
-                try { document.execCommand('selectAll', false, null); } catch {}
+              if ((ed.innerText || '').replace(/[\u200B-\u200D\uFEFF]/g, '').trim().length > 0) {
+                try {
+                  document.execCommand('selectAll', false, null);
+                  document.execCommand('delete', false, null);
+                } catch {}
               }
               ed.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
-              const afterLen = (ed.innerText || '').trim().length;
-              if (afterLen < Math.min(payloadText.length, 16)) {
-                try { document.execCommand('insertText', false, payloadText); } catch {}
+              const afterLen = (ed.innerText || '').replace(/[\u200B-\u200D\uFEFF]/g, '').trim().length;
+              if (afterLen < Math.min(cleanPayload.length, 16)) {
+                try { document.execCommand('insertText', false, cleanPayload); } catch {}
               }
-              ed.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertFromPaste', data: payloadText }));
+              try {
+                const walker = document.createTreeWalker(ed, NodeFilter.SHOW_TEXT);
+                let tn;
+                while ((tn = walker.nextNode())) {
+                  const v = tn.nodeValue || '';
+                  if (/[\u200B-\u200D\uFEFF]/.test(v) && v.replace(/[\u200B-\u200D\uFEFF]/g, '').length > 0) {
+                    tn.nodeValue = v.replace(/[\u200B-\u200D\uFEFF]/g, '');
+                  }
+                }
+              } catch {}
+              ed.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertFromPaste', data: cleanPayload.slice(-32) }));
               ed.dispatchEvent(new Event('change', { bubbles: true }));
-              return { ok: true, method: 'inline_paste', edLen: (ed.innerText || '').trim().length };
+              return { ok: true, method: 'inline_paste', edLen: (ed.innerText || '').replace(/[\u200B-\u200D\uFEFF]/g, '').trim().length };
             }
             return { ok: false, error: 'no_editor' };
           }

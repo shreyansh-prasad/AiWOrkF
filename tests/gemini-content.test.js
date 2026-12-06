@@ -207,4 +207,15 @@ test('Slice 4: Gemini Content Script Logic (Neon Matcher, Hybrid Payload, Text E
     assert.strictEqual(retryArgs.ed, fakeEditor);
     assert.strictEqual(retryArgs.count, 3);
   });
+
+  await t.test('12. Placeholder UI headers like "Gemini said" are ignored instead of completing prematurely', () => {
+    assert.strictEqual(context.isGeminiUiPlaceholderOnly('Gemini said'), true);
+    assert.strictEqual(context.isGeminiUiPlaceholderOnly('Answer now'), true);
+    assert.strictEqual(context.isGeminiUiPlaceholderOnly('Real technical analysis'), false);
+    const headerOnlyEl = {
+      querySelectorAll() { return []; },
+      innerText: 'Gemini said'
+    };
+    assert.strictEqual(context.extractGeminiAnswerText(headerOnlyEl), '');
+  });
 });

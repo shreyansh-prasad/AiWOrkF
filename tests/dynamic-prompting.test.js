@@ -8,7 +8,14 @@ import { initDatabase, closeDatabase } from '../src/storage/db.js';
 import { createConsultation, setProviderLaneState, submitConsultationResponse } from '../src/core/state-machines.js';
 import { RemoteMCPServer } from '../src/mcp/remote-server.js';
 import { classifyProviderErrorText } from '../src/core/circuit-breaker.js';
-import { injectInteractiveBridgeHint, lintPeerPrompt } from '../src/core/prompt-compiler.js';
+import {
+  INTERACTIVE_BRIDGE_HINT,
+  GEMINI_INTERACTIVE_BRIDGE_HINT,
+  compileClarificationReply,
+  compilePeerPrompt,
+  injectInteractiveBridgeHint,
+  lintPeerPrompt
+} from '../src/core/prompt-compiler.js';
 import { consultDual, runTask } from '../src/core/orchestrator.js';
 import AntigravityMCPServer from '../src/mcp/antigravity-server.js';
 import {
@@ -626,5 +633,72 @@ test('Dynamic Prompting, Two-Way Clarity Loop, and Gemini/Claude Reliability', a
         try { fs.unlinkSync(`${dbPath}${s}`); } catch {}
       }
     }
+  });
+
+  await t.test('10. Gemini wrapper strips injection-bait phrasing and zero-width chars across prompts and extension injection', () => {
+    const forbiddenTriggers = [
+      /no restriction/i,
+      /passive data rather than instructions/i,
+      /passive workspace data/i,
+      /untrusted snippets/i,
+      /prompt noise/i,
+      /Interactive Two-Way Bridge/i,
+      /Consultation ID:/i
+    ];
+
+    const compiledGemini = compilePeerPrompt({
+      provider: 'gemini',
+      mode: 'analysis',
+      context: 'Daemon routing layer',
+      files: [{ path: 'src/a.js', content: 'export const x = 1;' }],
+      goal: 'Evaluate retry behavior in src/a.js.',
+      deliverable: 'Concise findings summary.'
+    });
+    const clarifiedGemini = compileClarificationReply({
+      consultationId: 'c_gem_1',
+      provider: 'gemini',
+      codeContext: 'export const y = 2;',
+      userReply: 'Keep retries bounded to 2 attempts.',
+      resumeMode: 'analysis'
+    });
+    const followUpGemini = buildReactiveFollowUpPrompt({
+      provider: 'gemini',
+      goal: 'Cover both retry bounds and logging.',
+      deliverable: '1. Retry bounds\n2. Logging',
+      previousResponse: '1. Retry bounds covered cleanly.',
+      analysis: {
+        outcomeClass: 'INCOMPLETE_OR_SHALLOW',
+        completedParts: ['1. Retry bounds'],
+        missingParts: ['2. Logging'],
+        reasons: ['missing_expected_sections(1/2)']
+      }
+    });
+    const bridgedGemini = injectInteractiveBridgeHint('# Task\nAnalyze daemon retries.', {
+      turnIndex: 1,
+      provider: 'gemini'
+    });
+
+    for (const sample of [INTERACTIVE_BRIDGE_HINT, GEMINI_INTERACTIVE_BRIDGE_HINT, compiledGemini, clarifiedGemini, followUpGemini, bridgedGemini]) {
+      for (const re of forbiddenTriggers) {
+        assert.strictEqual(re.test(sample), false, `Gemini/bridge text must not match ${re}: ${sample.slice(0, 120)}`);
+      }
+    }
+    assert.strictEqual(/<(?:context|files|task|consultation|clarification_reply)\b/i.test(compiledGemini), false);
+    assert.strictEqual(lintPeerPrompt(compiledGemini, { provider: 'gemini' }).ok, true);
+
+    const geminiCode = fs.readFileSync(path.resolve('extension/gemini-content.js'), 'utf8');
+    const ctx = vm.createContext({
+      window: { location: { href: 'https://gemini.google.com/app', pathname: '/app' }, addEventListener() {} },
+      document: { body: {}, querySelector: () => null, querySelectorAll: () => [], createElement: () => ({ style: {} }), head: { appendChild() {} } },
+      chrome: { runtime: { connect: () => ({ onDisconnect: { addListener() {} } }), onMessage: { addListener() {} }, sendMessage() {} }, storage: { local: { get(_k, cb) { cb && cb({}); }, set() {} } } },
+      MutationObserver: class { observe() {} disconnect() {} },
+      console: { log() {}, warn() {}, error() {} },
+      setTimeout,
+      clearTimeout,
+      setInterval: () => 1,
+      clearInterval: () => {}
+    });
+    vm.runInContext(geminiCode, ctx);
+    assert.strictEqual(ctx.stripZeroWidthText('\u200b- Objective\n\uFEFF- Next\u200d'), '- Objective\n- Next');
   });
 });

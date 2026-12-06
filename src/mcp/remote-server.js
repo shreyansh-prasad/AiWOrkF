@@ -824,8 +824,9 @@ export class RemoteMCPServer {
                 const turnIndex = (effectiveContinueChat && existingThread?.chat_url)
                   ? (existingThread.turn_count || 1) + 1
                   : 1;
+                const cleanQuestionForFileCheck = String(question || '').replace(/\b(?:node|next|nuxt|react|vue|angular|express|three|electron|backbone)\.js\b/gi, '');
                 const wantTree = includeTree === true
-                  || (includeTree !== false && (resolvedMode === 'edit' || /\b(?:repo-explorer|codebase|outline|src\/|extension\/|tests\/|[a-z0-9_.-]+\.(?:js|ts|py|sql|json))\b/i.test(question)));
+                  || (includeTree !== false && (resolvedMode === 'edit' || /\b(?:repo-explorer|codebase|outline|src\/|extension\/|tests\/)\b/i.test(cleanQuestionForFileCheck) || /(?:[\\/][\w.-]+|[a-z0-9_.-]+\.(?:js|mjs|cjs|ts|tsx|jsx|py|sql|json))\b/i.test(cleanQuestionForFileCheck)));
                 const repoTree = (!noBridge && turnIndex === 1 && wantTree)
                   ? formatRepoTree(repoRoot, { maxEntries: normProvider === 'gemini' ? 250 : 120 })
                   : '';

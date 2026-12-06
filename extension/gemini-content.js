@@ -103,6 +103,11 @@ function isExactNeonLabel(rawText, targetModel = 'Neon') {
   return false;
 }
 
+function isGeminiUiPlaceholderOnly(text) {
+  const s = String(text || '').replace(/[\uE000-\uF8FF]/g, '').replace(/\s+/g, ' ').trim();
+  return !s || /^(?:gemini\s+said|show\s+thinking|hide\s+thinking|answer\s+now|skip\s+thinking|thinking\.{0,3}|sources|copy|just\s+now)$/i.test(s);
+}
+
 function extractGeminiAnswerText(responseEl) {
   if (!responseEl) return '';
   const rawNodes = Array.from(responseEl.querySelectorAll(GEMINI_SELECTORS.responseMarkdown.join(', ')));
@@ -116,18 +121,41 @@ function extractGeminiAnswerText(responseEl) {
     text = topNodes.map(n => n.innerText || '').join('\n\n');
   } else {
     let hasThinkingOnly = false;
+    let thoughtNodes = [];
     try {
-      const thoughtNodes = responseEl.querySelectorAll(GEMINI_SELECTORS.thinkingContainers);
-      if (thoughtNodes && thoughtNodes.length > 0) hasThinkingOnly = true;
+      thoughtNodes = Array.from(responseEl.querySelectorAll(GEMINI_SELECTORS.thinkingContainers) || []);
+      if (thoughtNodes.length > 0) hasThinkingOnly = true;
     } catch {}
-    if (hasThinkingOnly) return '';
-    text = responseEl.innerText || '';
+    if (hasThinkingOnly && typeof responseEl.cloneNode === 'function') {
+      try {
+        const clone = responseEl.cloneNode(true);
+        for (const el of Array.from(clone.querySelectorAll(`${GEMINI_SELECTORS.thinkingContainers}, message-actions, button, [role="button"]`))) {
+          el.remove();
+        }
+        const remainder = (clone.innerText || '')
+          .replace(/^\s*(Gemini said|Answer now|Show thinking|Hide thinking)\s*$/gim, '')
+          .trim();
+        if (remainder.length > 0) {
+          text = remainder;
+        } else {
+          return '';
+        }
+      } catch {
+        return '';
+      }
+    } else if (hasThinkingOnly) {
+      return '';
+    } else {
+      text = responseEl.innerText || '';
+    }
   }
 
-  return text
+  const cleaned = text
     .replace(/[\uE000-\uF8FF]/g, '')
+    .replace(/^\s*Gemini said\s*(?:\n+|$)/i, '')
     .replace(/\n\s*(Show thinking|Hide thinking|Sources|Copy|just now)\s*$/gi, '')
     .trim();
+  return isGeminiUiPlaceholderOnly(cleaned) ? '' : cleaned;
 }
 
 var geminiWakeWaiters = new Set();
@@ -508,7 +536,26 @@ function isGeminiResponseReady(responseEl, opts = {}) {
   return stableCount >= minStableTicks;
 }
 
+function stripZeroWidthText(s) {
+  return String(s || '').replace(/[\u200B-\u200D\uFEFF]/g, '');
+}
+
+function cleanEditorZeroWidthNodes(editor) {
+  try {
+    if (!editor || typeof document === 'undefined' || typeof document.createTreeWalker !== 'function' || typeof NodeFilter === 'undefined') return;
+    const walker = document.createTreeWalker(editor, NodeFilter.SHOW_TEXT);
+    let node;
+    while ((node = walker.nextNode())) {
+      const v = node.nodeValue || '';
+      if (/[\u200B-\u200D\uFEFF]/.test(v) && v.replace(/[\u200B-\u200D\uFEFF]/g, '').length > 0) {
+        node.nodeValue = v.replace(/[\u200B-\u200D\uFEFF]/g, '');
+      }
+    }
+  } catch {}
+}
+
 async function setEditorInlineText(editor, text) {
+  const cleanRaw = stripZeroWidthText(text);
   editor.focus();
   const selectAndDelete = () => {
     try {
@@ -521,56 +568,43 @@ async function setEditorInlineText(editor, text) {
     } catch {}
   };
 
-  // 1. Fast synchronous execCommand keeping Quill's root <p> & selection alive
+  // 1. Prefer MAIN-world ClipboardEvent plain-text paste (avoids per-line Quill \u200b cursor artifacts)
+  selectAndDelete();
+  if (typeof chrome !== 'undefined' && chrome.runtime && typeof chrome.runtime.sendMessage === 'function') {
+    const mainRes = await new Promise((resolve) => {
+      try {
+        chrome.runtime.sendMessage(
+          { type: 'EXECUTE_MAIN_WORLD_ATTACH', text: cleanRaw, mode: 'inline_paste' },
+          (res) => resolve(res || { ok: false })
+        );
+      } catch {
+        resolve({ ok: false });
+      }
+    });
+    await sleep(120);
+    cleanEditorZeroWidthNodes(editor);
+    if (mainRes && mainRes.ok && isEditorContentComplete(cleanRaw, editor.innerText)) {
+      return true;
+    }
+  }
+
+  // 2. Single-shot synchronous execCommand('insertText') fallback without per-line insertLineBreak \u200b injection
   selectAndDelete();
   try {
-    const raw = String(text || '');
-    const lines = raw.split(/\r?\n/);
-    if (lines.length <= 120) {
-      for (let i = 0; i < lines.length; i++) {
-        if (lines[i].length > 0) {
-          document.execCommand('insertText', false, lines[i]);
-        }
-        if (i < lines.length - 1) {
-          document.execCommand('insertLineBreak', false, null) || document.execCommand('insertParagraph', false, null);
-        }
-      }
-    } else {
-      document.execCommand('insertText', false, raw);
-    }
-    editor.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: raw.slice(-32) }));
+    document.execCommand('insertText', false, cleanRaw);
+    cleanEditorZeroWidthNodes(editor);
+    editor.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: cleanRaw.slice(-32) }));
     editor.dispatchEvent(new Event('change', { bubbles: true }));
     await sleep(80);
-    if (isEditorContentComplete(raw, editor.innerText)) {
+    if (isEditorContentComplete(cleanRaw, editor.innerText)) {
       return true;
     }
   } catch {}
 
-  // 2. MAIN-world ClipboardEvent plain-text paste + execCommand space nudge
-  selectAndDelete();
-  editor.focus();
-  await new Promise((resolve) => {
-    try {
-      chrome.runtime.sendMessage(
-        { type: 'EXECUTE_MAIN_WORLD_ATTACH', text, mode: 'inline_paste' },
-        (res) => resolve(res || { ok: false })
-      );
-    } catch {
-      resolve({ ok: false });
-    }
-  });
-  await sleep(150);
-  if (isEditorContentComplete(text, editor.innerText)) {
-    try {
-      document.execCommand('insertText', false, ' ');
-      document.execCommand('delete', false, null);
-    } catch {}
-    return true;
-  }
-
   // 3. Last resort DOM construction + native execCommand dirty nudge
   while (editor.firstChild) editor.removeChild(editor.firstChild);
-  populateQuillParagraphs(editor, text);
+  populateQuillParagraphs(editor, cleanRaw);
+  cleanEditorZeroWidthNodes(editor);
   try {
     const sel = window.getSelection();
     const r = document.createRange();
@@ -579,9 +613,11 @@ async function setEditorInlineText(editor, text) {
     sel.removeAllRanges();
     sel.addRange(r);
     document.execCommand('insertText', false, ' ');
+    document.execCommand('delete', false, null);
   } catch {}
+  cleanEditorZeroWidthNodes(editor);
   await sleep(100);
-  return isEditorContentComplete(text, editor.innerText);
+  return isEditorContentComplete(cleanRaw, editor.innerText);
 }
 
 async function attachLargePayload(editor, promptText) {
@@ -823,9 +859,15 @@ async function waitForGeminiResponse(initialCount, timeoutMs = 240000, expectedS
   let observedChatUrl = /\/app\/[a-zA-Z0-9_-]{4,}/.test(window.location.href) ? window.location.href : '';
   let hasStarted = false;
   let stableCount = 0;
-  let diagLogged = false;
+  let diagStep = 0;
+  let idleNoTextSince = 0;
   let answerNowClicked = false;
   const thinkBudgetMs = effort === 'low' ? 25000 : (effort === 'medium' ? 95000 : 195000);
+  const findAnswerNowBtn = () => Array.from(document.querySelectorAll('button, [role="button"]')).find(b => {
+    if (!isElementVisible(b)) return false;
+    const lbl = (b.innerText || b.getAttribute('aria-label') || '').replace(/[\uE000-\uF8FF]/g, '').replace(/\s+/g, ' ').trim();
+    return lbl.length <= 32 && /\b(?:answer\s+now|skip\s+thinking)\b/i.test(lbl);
+  }) || null;
 
   const observer = new MutationObserver(() => {});
 
@@ -873,9 +915,10 @@ async function waitForGeminiResponse(initialCount, timeoutMs = 240000, expectedS
         const hasToolbar = hasCompleteGeminiActionToolbar(latest);
         // On Gemini, the Send button disappears while Stop is active; absent sendBtn does NOT mean idle.
         const isIdleSendPresent = !!(sendBtn && !sendBtn.disabled && sendBtn.getAttribute('aria-disabled') !== 'true');
+        const isDictatePresentNow = Boolean(queryFirstVisible(['button[aria-label*="Dictate" i]', 'button[aria-label*="Microphone" i]']));
         const quietMs = Date.now() - lastTextChangeAt;
-        const requiredQuietMs = hasToolbar ? 2200 : (isIdleSendPresent ? 2800 : 4800);
-        const minTicks = hasToolbar ? 4 : 10;
+        const requiredQuietMs = hasToolbar ? 2200 : ((isIdleSendPresent || isDictatePresentNow) ? 10000 : 18000);
+        const minTicks = hasToolbar ? 4 : 16;
 
         if (
           hasStarted &&
@@ -918,29 +961,101 @@ async function waitForGeminiResponse(initialCount, timeoutMs = 240000, expectedS
           };
         }
       }
-      if (!diagLogged && Date.now() - startTime >= 12000) {
-        diagLogged = true;
-        const bodyTail = (document.body && document.body.innerText ? document.body.innerText : '').replace(/\s+/g, ' ').slice(-220);
-        remoteTrace(`Wait diag@12s: resp=${responses.length}/${initialCount} hasStarted=${hasStarted} stop=${Boolean(stopBtn)} send=${Boolean(sendBtn)} url=${window.location.href} lastLen=${lastText.length} tail=${JSON.stringify(bodyTail)}`);
+      const elapsedMs = Date.now() - startTime;
+      const diagCheckpoints = [12000, 35000, 70000, 110000, 165000, 215000];
+      if (diagStep < diagCheckpoints.length && elapsedMs >= diagCheckpoints[diagStep]) {
+        const tagMs = Math.round(elapsedMs / 1000);
+        diagStep++;
+        const latestEl = responses.length > initialCount ? responses[responses.length - 1] : null;
+        const rawPreview = latestEl ? String(latestEl.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 220) : '';
+        const mdCount = latestEl ? latestEl.querySelectorAll(GEMINI_SELECTORS.responseMarkdown.join(', ')).length : 0;
+        const thoughtCount = latestEl ? latestEl.querySelectorAll(GEMINI_SELECTORS.thinkingContainers).length : 0;
+        const ansBtn = findAnswerNowBtn();
+        const bodyTail = (document.body && document.body.innerText ? document.body.innerText : '').replace(/\s+/g, ' ').slice(-180);
+        const respLens = responses.slice(initialCount).map(r => extractGeminiAnswerText(r).length).join(',');
+        remoteTrace(`Wait diag@${tagMs}s: vis=${document.visibilityState} resp=${responses.length}/${initialCount} respLens=[${respLens}] hasStarted=${hasStarted} stop=${Boolean(stopBtn)} send=${Boolean(sendBtn)} md=${mdCount} thought=${thoughtCount} ansNow=${Boolean(ansBtn)} lastLen=${lastText.length} raw=${JSON.stringify(rawPreview)} tail=${JSON.stringify(bodyTail)}`);
       }
-      if (!answerNowClicked && lastText.length === 0 && stopBtn && Date.now() - startTime >= thinkBudgetMs) {
-        const answerNowBtn = Array.from(document.querySelectorAll('button, [role="button"]')).find(b => {
-          if (!isElementVisible(b)) return false;
-          const lbl = (b.innerText || b.getAttribute('aria-label') || '').replace(/[\uE000-\uF8FF]/g, '').replace(/\s+/g, ' ').trim();
-          return lbl.length <= 28 && /\banswer\s+now\b/i.test(lbl);
-        });
+      const isDictateVisible = Boolean(queryFirstVisible(['button[aria-label*="Dictate" i]', 'button[aria-label*="Microphone" i]']));
+      const isComposerIdle = Boolean((sendBtn && !sendBtn.disabled && sendBtn.getAttribute('aria-disabled') !== 'true') || isDictateVisible);
+      if (!stopBtn && !findAnswerNowBtn() && hasStarted && lastText.length === 0) {
+        if (!idleNoTextSince) idleNoTextSince = Date.now();
+        const idleThresholdMs = isComposerIdle ? 15000 : 28000;
+        if (elapsedMs >= 20000 && Date.now() - idleNoTextSince >= idleThresholdMs) {
+          idleNoTextSince = Date.now();
+          const latestIdle = responses.length > initialCount ? responses[responses.length - 1] : null;
+          const idleRaw = String((latestIdle && latestIdle.innerText) || '').replace(/[\uE000-\uF8FF]/g, '').replace(/\s+/g, ' ').trim();
+          const contentEl = latestIdle ? (latestIdle.querySelector('.response-container-content, message-content, model-thoughts') || latestIdle) : null;
+          const idleHtml = String((contentEl && contentEl.innerHTML) || '').replace(/\s+/g, ' ');
+          const bodyTailNow = (document.body && document.body.innerText ? document.body.innerText : '').replace(/\s+/g, ' ').slice(-240);
+          const alertText = Array.from(document.querySelectorAll('[role="alert"], [data-test-id*="error" i], .error-message, .snackbar'))
+            .filter(isElementVisible)
+            .map(el => (el.innerText || '').replace(/\s+/g, ' ').trim())
+            .filter(Boolean)
+            .join(' | ');
+          remoteTrace(`Gemini idle@${Math.round(elapsedMs / 1000)}s vis=${document.visibilityState} send=${Boolean(sendBtn)} dictate=${isDictateVisible} raw=${JSON.stringify(idleRaw.slice(0, 120))} alert=${JSON.stringify(alertText.slice(0, 120))}`);
+          remoteTrace(`Gemini idleBodyTail: ${bodyTailNow}`);
+          remoteTrace(`Gemini idleContentHTML: ${idleHtml.slice(0, 360)}`);
+          const errCandidate = alertText || (!isGeminiUiPlaceholderOnly(idleRaw) ? idleRaw : '');
+          if (errCandidate) {
+            const bodyErr = classifyGeminiErrorText(errCandidate, { expectedSentinel });
+            if (bodyErr.isError && bodyErr.reason !== 'empty_response') {
+              return {
+                success: false,
+                transientError: true,
+                errorClass: bodyErr.errorClass === 'rate_limit' ? 'rate_limit' : 'provider_transient_error',
+                error: `${bodyErr.reason}: ${errCandidate.slice(0, 140)}`,
+                responseText: errCandidate,
+                chatUrl: observedChatUrl || window.location.href
+              };
+            }
+          }
+          if (idleRaw.length > 0 && !isGeminiUiPlaceholderOnly(idleRaw) && hasCompleteGeminiActionToolbar(latestIdle)) {
+            const stripped = idleRaw.replace(/^Gemini said\s*/i, '').trim();
+            if (stripped && !isGeminiUiPlaceholderOnly(stripped)) {
+              return { success: true, responseText: stripped, chatUrl: observedChatUrl || window.location.href };
+            }
+          }
+          if (isComposerIdle) {
+            return {
+              success: false,
+              transientError: true,
+              errorClass: 'provider_transient_error',
+              error: `empty_response: Gemini returned idle composer (${idleRaw || 'no text'})`,
+              responseText: idleRaw,
+              chatUrl: observedChatUrl || window.location.href
+            };
+          }
+        }
+      } else {
+        idleNoTextSince = 0;
+      }
+      if (!answerNowClicked && lastText.length === 0 && stopBtn && elapsedMs >= thinkBudgetMs) {
+        const answerNowBtn = findAnswerNowBtn();
         if (answerNowBtn) {
           answerNowClicked = true;
           remoteTrace(`Thinking budget (${thinkBudgetMs}ms, effort=${effort}) reached; clicking "Answer now" to flush output.`);
-          try { answerNowBtn.click(); } catch { pointerClick(answerNowBtn); }
+          try { pointerClick(answerNowBtn); answerNowBtn.click(); } catch {}
         }
+      }
+      if (stopBtn && !findAnswerNowBtn() && hasStarted && elapsedMs >= thinkBudgetMs + 60000 && (Date.now() - lastTextChangeAt) >= 90000 && lastText.length < 200) {
+        remoteTrace(`Gemini Neon stream stalled (${Math.round(elapsedMs / 1000)}s elapsed, ${(Date.now() - lastTextChangeAt)}ms since progress, lastLen=${lastText.length}); failing cleanly.`);
+        return {
+          success: false,
+          transientError: true,
+          errorClass: 'timeout',
+          error: `Gemini Neon stream stalled mid-response (${Math.round(elapsedMs / 1000)}s)`,
+          responseText: lastText,
+          chatUrl: observedChatUrl || window.location.href
+        };
       }
     }
 
+    const finalStopBtn = queryFirstVisible(GEMINI_SELECTORS.stopButton);
     const finalResponses = getGeminiResponses();
     if (finalResponses.length > initialCount) {
       const latestFinal = finalResponses[finalResponses.length - 1];
       const txt = extractGeminiAnswerText(latestFinal);
+      const finalToolbar = hasCompleteGeminiActionToolbar(latestFinal);
       if (txt.length > 4) {
         const errClass = classifyGeminiErrorText(txt, { expectedSentinel });
         if (errClass.isError) {
@@ -953,7 +1068,17 @@ async function waitForGeminiResponse(initialCount, timeoutMs = 240000, expectedS
             chatUrl: observedChatUrl || window.location.href
           };
         }
-        return { success: true, responseText: txt, chatUrl: observedChatUrl || window.location.href };
+        if (!finalStopBtn && (finalToolbar || txt.length >= 160)) {
+          return { success: true, responseText: txt, chatUrl: observedChatUrl || window.location.href };
+        }
+        return {
+          success: false,
+          transientError: true,
+          errorClass: 'timeout',
+          error: `Timeout waiting for Gemini Neon response (incomplete stream len=${txt.length}, stop=${Boolean(finalStopBtn)}, toolbar=${finalToolbar})`,
+          responseText: txt,
+          chatUrl: observedChatUrl || window.location.href
+        };
       }
     }
     return { error: 'Timeout waiting for Gemini Neon response' };
@@ -979,6 +1104,17 @@ async function clickGeminiSend(editor, initialCount = 0) {
   let lastBtn = null;
   let lastDisabled = true;
   let clickAttempts = 0;
+  if (typeof document !== 'undefined' && document.visibilityState !== 'visible' && typeof chrome !== 'undefined' && chrome.runtime && typeof chrome.runtime.sendMessage === 'function') {
+    await new Promise((resolve) => {
+      try {
+        chrome.runtime.sendMessage({ type: 'ACTIVATE_WORKER_TAB' }, () => resolve());
+      } catch {
+        resolve();
+      }
+    });
+    await sleep(250);
+  }
+  cleanEditorZeroWidthNodes(editor);
   for (let i = 0; i < 15; i++) {
     const btn = findSendBtn();
     lastBtn = btn;
@@ -1094,9 +1230,9 @@ async function recoverAndRetryGeminiSend(editor, initialCount, opts = {}) {
   await waitFn(act && act.ok ? 250 : 100);
 
   try {
-    const rawEdText = (editor.innerText || '').trim();
+    const rawEdText = stripZeroWidthText(editor.innerText || '').trim();
     if (opts.promptText && typeof sendRuntimeMsg === 'function') {
-      await sendRuntimeMsg({ type: 'EXECUTE_MAIN_WORLD_ATTACH', text: String(opts.promptText), mode: 'inline_paste' });
+      await sendRuntimeMsg({ type: 'EXECUTE_MAIN_WORLD_ATTACH', text: stripZeroWidthText(opts.promptText), mode: 'inline_paste' });
       await waitFn(180);
     } else if (rawEdText && typeof sendRuntimeMsg === 'function') {
       await sendRuntimeMsg({ type: 'EXECUTE_MAIN_WORLD_ATTACH', text: rawEdText, mode: 'inline_paste' });
@@ -1305,8 +1441,16 @@ async function executeGeminiConsultation(consultation) {
     }
 
     const initialCount = getGeminiResponses().length;
+    if (typeof document !== 'undefined' && document.visibilityState !== 'visible' && typeof chrome !== 'undefined' && chrome.runtime && typeof chrome.runtime.sendMessage === 'function') {
+      const actRes = await new Promise((resolve) => {
+        try { chrome.runtime.sendMessage({ type: 'ACTIVATE_WORKER_TAB' }, (r) => resolve(r || {})); } catch { resolve({}); }
+      });
+      await sleep(300);
+      remoteTrace(`Pre-inject activate: vis=${document.visibilityState} focus=${typeof document.hasFocus === 'function' ? document.hasFocus() : null} act=${JSON.stringify(actRes)}`);
+    }
     remoteTrace(`Editor ready. Initial responses=${initialCount}. Injecting payload...`);
     await injectGeminiPayload(editor, consultation.question || '');
+    await sleep(750);
 
     remoteTrace('Clicking Send button...');
     let sentOk = await clickGeminiSend(editor, initialCount);
