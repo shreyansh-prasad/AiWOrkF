@@ -14,6 +14,12 @@ import { routeNeonEffort, selectEscalationStep } from './effort-router.js';
 import { selectQuotaAwarePlan } from './quota-router.js';
 import { initDatabase } from '../storage/db.js';
 import { recordFailureEpisode, retrieveRelevantEpisodes } from '../storage/fts.js';
+import {
+  analyzePeerResponse,
+  buildReactiveFollowUpPrompt,
+  formatProviderHealthAlert,
+  stitchContinuedResponse
+} from './dialogue.js';
 
 function sanitizeEpisodeText(raw) {
   return String(raw || '')
@@ -108,7 +114,14 @@ export async function askDaemonHttp(payload, { daemonPort = Number(process.env.A
         try {
           const data = JSON.parse(body || '{}');
           if (res.statusCode === 200 && data.success) resolve(data);
-          else reject(new Error(data.error || `HTTP ${res.statusCode}`));
+          else {
+            const err = new Error(data.error || `HTTP ${res.statusCode}`);
+            if (data.errorClass) err.errorClass = data.errorClass;
+            if (data.transientError !== undefined) err.transientError = Boolean(data.transientError);
+            if (data.chatUrl) err.chatUrl = data.chatUrl;
+            if (data.consultationId) err.consultationId = data.consultationId;
+            reject(err);
+          }
         } catch (err) {
           reject(err);
         }
@@ -438,10 +451,10 @@ export async function consultDual(options = {}) {
       allowVerbatim: allowVerbatim || !rawUserPrompt
     });
     if (!noBridge && compiledFiles.length === 0) {
-      promptText = injectInteractiveBridgeHint(promptText, { turnIndex: 1, noBridge });
+      promptText = injectInteractiveBridgeHint(promptText, { turnIndex: 1, noBridge, provider: prov });
     }
     const effectiveRole = options.role || (mode === 'review' ? 'verifier' : 'author');
-    return dispatch({
+    const firstTurn = await dispatch({
       question: promptText,
       provider: prov,
       mode,
@@ -460,25 +473,145 @@ export async function consultDual(options = {}) {
       filesTouched: files.length,
       modelPreference: prov === 'gemini' ? 'Neon' : undefined
     });
+
+    let combinedText = firstTurn?.responseText || '';
+    let latestTurn = firstTurn;
+    let turnsUsed = 1;
+    let analysis = analyzePeerResponse({
+      provider: prov,
+      responseText: combinedText,
+      goal: targetGoal,
+      deliverable,
+      mode,
+      chatUrl: latestTurn?.chatUrl || null
+    });
+
+    const maxReactiveTurns = Math.max(1, Math.min(4, Number(options.maxReactiveTurns ?? 2)));
+    while (
+      options.dynamicPrompting !== false &&
+      options.autoFollowUp !== false &&
+      latestTurn?.consultationId &&
+      analysis.outcomeClass === 'INCOMPLETE_OR_SHALLOW' &&
+      turnsUsed < maxReactiveTurns
+    ) {
+      const followUp = buildReactiveFollowUpPrompt({
+        provider: prov,
+        previousResponse: latestTurn.responseText || combinedText,
+        analysis,
+        goal: targetGoal,
+        deliverable
+      });
+      const nextTurn = await dispatch({
+        question: followUp,
+        provider: prov,
+        mode,
+        role: effectiveRole,
+        resumeConsultationId: latestTurn.consultationId,
+        sessionKey: sessionKey || undefined,
+        workspaceRoot: repoRoot || undefined,
+        persist,
+        ephemeral: ephemeral !== undefined ? ephemeral : false,
+        maxAutoHops,
+        noBridge: true,
+        includeTree: false,
+        repoRoot,
+        filesTouched: files.length,
+        modelPreference: prov === 'gemini' ? 'Neon' : undefined
+      });
+      if (!nextTurn || nextTurn.success === false) break;
+      turnsUsed++;
+      latestTurn = nextTurn;
+      const piece = (nextTurn.responseText || '').trim();
+      combinedText = stitchContinuedResponse(combinedText, piece);
+      analysis = analyzePeerResponse({
+        provider: prov,
+        responseText: combinedText,
+        goal: targetGoal,
+        deliverable,
+        mode,
+        chatUrl: latestTurn?.chatUrl || firstTurn?.chatUrl || null
+      });
+    }
+
+    return {
+      ...latestTurn,
+      responseText: combinedText,
+      turnsUsed,
+      analysis
+    };
   }));
 
-  const formatEntry = (r) => r && r.status === 'fulfilled'
-    ? {
-        ok: true,
-        status: r.value.status || 'DONE',
-        responseText: r.value.responseText || '',
-        consultationId: r.value.consultationId || null,
-        chatUrl: r.value.chatUrl || null,
-        needsClarification: !!r.value.needsClarification
+  const formatEntry = (prov, r) => {
+    if (r && r.status === 'fulfilled') {
+      const val = r.value || {};
+      const entryAnalysis = val.analysis || analyzePeerResponse({
+        provider: prov,
+        responseText: val.responseText || '',
+        goal: targetGoal,
+        deliverable,
+        mode,
+        chatUrl: val.chatUrl || null
+      });
+      if (entryAnalysis.outcomeClass === 'UNAVAILABLE_OR_ERROR') {
+        return {
+          ok: false,
+          status: 'FAILED',
+          errorClass: entryAnalysis.health.errorClass,
+          error: val.error || entryAnalysis.health.alert,
+          consultationId: val.consultationId || null,
+          chatUrl: val.chatUrl || null,
+          responseText: val.responseText || '',
+          turnsUsed: val.turnsUsed || 1,
+          analysis: entryAnalysis,
+          health: entryAnalysis.health
+        };
       }
-    : {
-        ok: false,
-        error: r ? (r.reason?.message || String(r.reason)) : 'skipped_not_selected'
+      return {
+        ok: true,
+        status: val.status || 'DONE',
+        responseText: val.responseText || '',
+        consultationId: val.consultationId || null,
+        chatUrl: val.chatUrl || null,
+        needsClarification: Boolean(val.needsClarification || entryAnalysis.outcomeClass === 'NEEDS_CLARIFICATION'),
+        questionsForAntigravity: entryAnalysis.questionsForAntigravity || [],
+        turnsUsed: val.turnsUsed || 1,
+        analysis: entryAnalysis,
+        health: entryAnalysis.health
       };
+    }
 
-  const claude = providers.includes('claude') ? formatEntry(settled[providers.indexOf('claude')]) : { ok: false, error: 'skipped_not_selected' };
-  const gemini = providers.includes('gemini') ? formatEntry(settled[providers.indexOf('gemini')]) : { ok: false, error: 'skipped_not_selected' };
-  return { ok: claude.ok || gemini.ok, claude, gemini, providersQueried: providers };
+    if (!r) {
+      return { ok: false, error: 'skipped_not_selected', health: null };
+    }
+    const errMsg = r.reason?.message || String(r.reason);
+    const errHealth = formatProviderHealthAlert({
+      provider: prov,
+      ok: false,
+      errorClass: r.reason?.errorClass || null,
+      error: errMsg,
+      chatUrl: r.reason?.chatUrl || null
+    });
+    return {
+      ok: false,
+      status: 'FAILED',
+      errorClass: errHealth.errorClass,
+      error: errMsg,
+      chatUrl: r.reason?.chatUrl || null,
+      health: errHealth
+    };
+  };
+
+  const claude = providers.includes('claude') ? formatEntry('claude', settled[providers.indexOf('claude')]) : { ok: false, error: 'skipped_not_selected', health: null };
+  const gemini = providers.includes('gemini') ? formatEntry('gemini', settled[providers.indexOf('gemini')]) : { ok: false, error: 'skipped_not_selected', health: null };
+  const alerts = [claude.health?.alert, gemini.health?.alert].filter(Boolean);
+  return {
+    ok: claude.ok || gemini.ok,
+    claude,
+    gemini,
+    providersQueried: providers,
+    providerHealth: { claude: claude.health, gemini: gemini.health },
+    alerts
+  };
 }
 
 async function fetchLiveQuotaStates(daemonPort) {
@@ -735,6 +868,12 @@ export async function runTask(options = {}) {
   }
 
   if (outcome.needsClarification) {
+    const clarifyHealth = formatProviderHealthAlert({
+      provider: outcome.provider || currentProvider,
+      ok: true,
+      status: outcome.status,
+      chatUrl: outcome.chatUrl || null
+    });
     return {
       ok: true,
       verified: false,
@@ -748,23 +887,93 @@ export async function runTask(options = {}) {
       routed,
       quotaPlan,
       effort: resolvedEffort,
-      responseText: outcome.responseText || ''
+      responseText: outcome.responseText || '',
+      health: clarifyHealth,
+      alerts: clarifyHealth.alert ? [clarifyHealth.alert] : []
     };
   }
 
   if (mode !== 'edit' || !apply) {
-    return {
-      ok: true,
-      verified: false,
-      status: outcome.status || 'DONE',
-      needsClarification: false,
-      consultationId: outcome.consultationId,
-      chatUrl: outcome.chatUrl || null,
+    let combinedText = outcome.responseText || '';
+    let latestOutcome = outcome;
+    let turnsUsed = 1;
+    let analysis = analyzePeerResponse({
       provider: outcome.provider || currentProvider,
+      responseText: combinedText,
+      goal: effectiveGoal,
+      deliverable,
+      mode,
+      chatUrl: outcome.chatUrl || null
+    });
+
+    const maxReactiveTurns = Math.max(1, Math.min(4, Number(options.maxReactiveTurns ?? 2)));
+    while (
+      options.dynamicPrompting !== false &&
+      options.autoFollowUp !== false &&
+      latestOutcome?.consultationId &&
+      analysis.outcomeClass === 'INCOMPLETE_OR_SHALLOW' &&
+      turnsUsed < maxReactiveTurns
+    ) {
+      const followUp = buildReactiveFollowUpPrompt({
+        provider: latestOutcome.provider || currentProvider,
+        previousResponse: latestOutcome.responseText || combinedText,
+        analysis,
+        goal: effectiveGoal,
+        deliverable
+      });
+      const nextOutcome = await dispatch({
+        question: followUp,
+        provider: latestOutcome.provider || currentProvider,
+        mode,
+        forceNewChat: false,
+        resumeConsultationId: latestOutcome.consultationId,
+        sessionKey: sessionKey || undefined,
+        taskId: taskId || undefined,
+        persist,
+        ephemeral: ephemeral !== undefined ? ephemeral : undefined,
+        maxAutoHops,
+        noBridge: true,
+        includeTree: false,
+        repoRoot,
+        filesTouched: files.length,
+        modelPreference: (latestOutcome.provider || currentProvider) === 'gemini' ? 'Neon' : undefined
+      });
+      if (!nextOutcome || nextOutcome.success === false) break;
+      turnsUsed++;
+      latestOutcome = nextOutcome;
+      const piece = (nextOutcome.responseText || '').trim();
+      combinedText = stitchContinuedResponse(combinedText, piece);
+      analysis = analyzePeerResponse({
+        provider: latestOutcome.provider || currentProvider,
+        responseText: combinedText,
+        goal: effectiveGoal,
+        deliverable,
+        mode,
+        chatUrl: latestOutcome.chatUrl || outcome.chatUrl || null
+      });
+    }
+
+    const alerts = analysis.health?.alert ? [analysis.health.alert] : [];
+    const failedOutcome = analysis.outcomeClass === 'UNAVAILABLE_OR_ERROR';
+    return {
+      ok: !failedOutcome,
+      verified: false,
+      status: failedOutcome ? 'FAILED' : (latestOutcome.status || 'DONE'),
+      error: failedOutcome ? (analysis.health?.alert || 'Provider failed to produce usable output') : undefined,
+      errorClass: failedOutcome ? analysis.health?.errorClass : undefined,
+      needsClarification: analysis.outcomeClass === 'NEEDS_CLARIFICATION',
+      userQuestions: analysis.questionsForAntigravity || [],
+      consultationId: latestOutcome.consultationId,
+      chatUrl: latestOutcome.chatUrl || null,
+      provider: latestOutcome.provider || currentProvider,
       routed,
       quotaPlan,
       effort: resolvedEffort,
-      responseText: outcome.responseText || ''
+      turnsUsed,
+      analysis,
+      health: analysis.health,
+      alerts,
+      responseText: combinedText
     };
   }
 

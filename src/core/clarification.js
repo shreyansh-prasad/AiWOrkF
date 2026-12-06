@@ -17,7 +17,7 @@ export { isSensitivePath, resolveSafeRepoPath, sanitizeSnippetSecrets };
 
 const CODE_NEED_TYPES = new Set(['file', 'tree', 'list', 'outline', 'symbol', 'search', 'git', 'memory']);
 
-const CLARIFICATION_LEAD_REGEX = /\b(?:please clarify|could you (?:please )?(?:clarify|confirm|tell me|let me know|share|specify)|can you (?:please )?(?:clarify|confirm|tell me|let me know|share|specify)|before (?:i|we) (?:proceed|implement|edit|continue|start|begin|write|design)|to (?:give|provide|recommend|build) (?:you )?(?:the )?(?:best|right|exact|accurate)|which (?:option|approach|thinking|mode|level)|would you prefer|do you want|need(?:s)? (?:a few |some |more |additional )?(?:detail|details|info|information|context|clarification|input|answers?)|i have (?:a couple of |a few |some |the following )?questions?)\b/i;
+const CLARIFICATION_LEAD_REGEX = /\b(?:please clarify|could you (?:please )?(?:clarify|confirm|tell me|let me know|share|specify)|can you (?:please )?(?:clarify|confirm|tell me|let me know|share|specify)|before (?:i|we) (?:proceed|implement|edit|continue|start|begin|write|design|propose|finalize|answer|respond)|to (?:give|provide|recommend|build|tailor) (?:you )?(?:the |this )?(?:best|right|exact|accurate|accurately)|which (?:option|approach|thinking|mode|level)|would you prefer|do you want|need(?:s)? (?:a few |some |more |additional )?(?:detail|details|info|information|context|clarification|input|answers?)|(?:i have |with )?(?:a couple of |a few |several |some |the following )?(?:quick )?questions?)\b/i;
 
 const COURTESY_QUESTION_REGEX = /\b(?:any(?:thing)? else|any other questions|if you (?:need|want|have) (?:anything|any (?:more |other )?questions)|would you like me to explain anything)\b/i;
 
@@ -35,6 +35,8 @@ function splitPlainNeeds(rawNeeds) {
     .filter(Boolean)
     .map(text => ({ type: 'user', path: '', query: '', text }));
 }
+
+const DECLARATIVE_CLARIFY_LEAD_REGEX = /\b(?:please (?:share|provide|attach|supply|send):|i need these(?: from [^:\n]+)?:\s*|send those and i(?:'|’)ll|to (?:produce|provide|give|answer|complete|verify) [^.\n]{0,60},?\s*please (?:share|provide|attach|supply)|cannot verify [^.\n]{0,60} without guessing|once you (?:provide|share|attach|supply) (?:those|these|the))\b/i;
 
 function extractProseQuestions(rawResponse) {
   if (!rawResponse || rawResponse.includes('<result>') || /<(?:edit|create)\b/i.test(rawResponse)) {
@@ -65,6 +67,17 @@ function extractProseQuestions(rawResponse) {
     if (cleaned.length > 0) {
       return cleaned.slice(0, 5).map(text => ({ type: 'user', path: '', query: '', text }));
     }
+  }
+
+  if (proseOnly.length < 1200 && DECLARATIVE_CLARIFY_LEAD_REGEX.test(proseOnly)) {
+    const shareIdx = lines.findIndex(l => /\bplease (?:share|provide|attach|supply):/i.test(l));
+    const items = (shareIdx >= 0 ? lines.slice(shareIdx + 1) : lines)
+      .filter(l => !/^once you (?:provide|share|attach|supply)\b/i.test(l) && l.length >= 12)
+      .slice(0, 5);
+    if (items.length > 0) {
+      return items.map(text => ({ type: 'user', path: '', query: '', text }));
+    }
+    return [{ type: 'user', path: '', query: '', text: lines[0] || proseOnly.slice(0, 200) }];
   }
 
   return [];

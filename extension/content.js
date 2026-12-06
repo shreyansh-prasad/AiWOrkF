@@ -1067,14 +1067,18 @@ Reply with exactly one block, wrapped in a four-backtick xml fence:
     const sels = [
       'button[aria-label="Send message"]',
       'button[aria-label="Send Message"]',
-      'button[data-testid*="send" i]:not([data-testid*="feedback" i])',
-      'button[aria-label*="Send" i]:not([aria-label*="feedback" i])',
-      'fieldset button[type="submit"]',
-      'form button[type="submit"]'
+      'button[data-testid*="send" i]:not([data-testid*="feedback" i]):not([data-testid*="stop" i]):not([aria-label*="Stop" i])',
+      'button[aria-label*="Send" i]:not([aria-label*="feedback" i]):not([aria-label*="Stop" i])',
+      'fieldset button[type="submit"]:not([aria-label*="Stop" i]):not([data-testid*="stop" i])',
+      'form button[type="submit"]:not([aria-label*="Stop" i]):not([data-testid*="stop" i])'
     ];
     for (const s of sels) {
       const candidates = Array.from(scope.querySelectorAll(s)).concat(Array.from(document.querySelectorAll(s)));
-      const found = candidates.find(btn => btn && !btn.disabled && btn.getAttribute('aria-disabled') !== 'true' && isElementVisible(btn));
+      const found = candidates.find(btn => {
+        if (!btn || btn.disabled || btn.getAttribute('aria-disabled') === 'true' || !isElementVisible(btn)) return false;
+        const lbl = `${btn.getAttribute('aria-label') || ''} ${btn.getAttribute('data-testid') || ''}`.toLowerCase();
+        return !lbl.includes('stop');
+      });
       if (found) return found;
     }
     return null;
@@ -1094,7 +1098,7 @@ Reply with exactly one block, wrapped in a four-backtick xml fence:
   const checkEditorCleared = () => {
     const ed = document.querySelector('div.ProseMirror[contenteditable="true"], fieldset div[contenteditable="true"], textarea') || editor;
     const txt = (ed?.innerText || ed?.value || '').replace(/[\u200B-\u200D\uFEFF]/g, '').trim();
-    return txt.length === 0 || getAssistantMessages().length > initialMessageCount || !!document.querySelector('button[aria-label*="Stop" i], button[data-testid*="stop" i]');
+    return txt.length === 0 || sseGenerationActive || getAssistantMessages().length > initialMessageCount || !!document.querySelector('button[aria-label*="Stop" i], button[data-testid*="stop" i]');
   };
 
   // Verify within 1.8s that editor cleared or generation started; otherwise recover via ACTIVATE_WORKER_TAB + MAIN-world paste/click
@@ -1105,25 +1109,31 @@ Reply with exactly one block, wrapped in a four-backtick xml fence:
     await sendRuntimeMsg({ type: 'ACTIVATE_WORKER_TAB' });
     await sleep(220);
 
-    const mainClick = await sendRuntimeMsg({ type: 'EXECUTE_MAIN_WORLD_ATTACH', text: '', mode: 'click_send' });
-    editorCleared = await waitForCondition(checkEditorCleared, 1200, 80);
-
+    // Re-check after waking tab so React transitioning Send -> Stop never gets Stop-clicked!
+    editorCleared = checkEditorCleared();
     if (!editorCleared) {
-      const mainPaste = await sendRuntimeMsg({ type: 'EXECUTE_MAIN_WORLD_ATTACH', text: promptText, mode: 'inline_paste' });
-      await sleep(250);
-      const mainClick2 = await sendRuntimeMsg({ type: 'EXECUTE_MAIN_WORLD_ATTACH', text: '', mode: 'click_send' });
-      editorCleared = await waitForCondition(checkEditorCleared, 1500, 80);
+      const mainClick = await sendRuntimeMsg({ type: 'EXECUTE_MAIN_WORLD_ATTACH', text: '', mode: 'click_send' });
+      editorCleared = await waitForCondition(checkEditorCleared, 1200, 80);
+
       if (!editorCleared) {
-        editor.focus();
-        editor.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true }));
-        editor.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true }));
-        editorCleared = await waitForCondition(checkEditorCleared, 1000, 80);
-      }
-      if (!editorCleared) {
-        const curEd = document.querySelector('div.ProseMirror[contenteditable="true"], fieldset div[contenteditable="true"], textarea') || editor;
-        remoteTraceClaude(`Claude send fail diag: edLen=${(curEd?.innerText || curEd?.value || '').length} hasFocus=${document.hasFocus?.()} vis=${document.visibilityState} mainClick1=${JSON.stringify(mainClick)} mainPaste=${JSON.stringify(mainPaste)} mainClick2=${JSON.stringify(mainClick2)}`);
-        activeExecutionState.status = 'idle';
-        return { error: 'browser_send_failed: Claude prompt remained in editor after Send click' };
+        const mainPaste = await sendRuntimeMsg({ type: 'EXECUTE_MAIN_WORLD_ATTACH', text: promptText, mode: 'inline_paste' });
+        await sleep(250);
+        const mainClick2 = checkEditorCleared()
+          ? { ok: true, skippedAlreadyCleared: true }
+          : await sendRuntimeMsg({ type: 'EXECUTE_MAIN_WORLD_ATTACH', text: '', mode: 'click_send' });
+        editorCleared = await waitForCondition(checkEditorCleared, 1500, 80);
+        if (!editorCleared) {
+          editor.focus();
+          editor.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true }));
+          editor.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true }));
+          editorCleared = await waitForCondition(checkEditorCleared, 1000, 80);
+        }
+        if (!editorCleared) {
+          const curEd = document.querySelector('div.ProseMirror[contenteditable="true"], fieldset div[contenteditable="true"], textarea') || editor;
+          remoteTraceClaude(`Claude send fail diag: edLen=${(curEd?.innerText || curEd?.value || '').length} hasFocus=${document.hasFocus?.()} vis=${document.visibilityState} mainClick1=${JSON.stringify(mainClick)} mainPaste=${JSON.stringify(mainPaste)} mainClick2=${JSON.stringify(mainClick2)}`);
+          activeExecutionState.status = 'idle';
+          return { error: 'browser_send_failed: Claude prompt remained in editor after Send click' };
+        }
       }
     }
   }
@@ -1321,15 +1331,16 @@ async function clickSendButton(editor) {
   const selectors = [
     'button[aria-label="Send Message"]',
     'button[aria-label="Send message"]',
-    'button[data-testid*="send" i]:not([data-testid*="feedback" i])',
-    'button[aria-label*="Send" i]:not([aria-label*="feedback" i])',
-    'fieldset button[type="submit"]',
-    'form button[type="submit"]'
+    'button[data-testid*="send" i]:not([data-testid*="feedback" i]):not([data-testid*="stop" i]):not([aria-label*="Stop" i])',
+    'button[aria-label*="Send" i]:not([aria-label*="feedback" i]):not([aria-label*="Stop" i])',
+    'fieldset button[type="submit"]:not([aria-label*="Stop" i]):not([data-testid*="stop" i])',
+    'form button[type="submit"]:not([aria-label*="Stop" i]):not([data-testid*="stop" i])'
   ];
 
   for (const sel of selectors) {
     const btn = container.querySelector(sel) || document.querySelector(sel);
-    if (btn && !btn.disabled && btn.getAttribute('aria-disabled') !== 'true' && isElementVisible(btn)) {
+    const lbl = `${btn?.getAttribute?.('aria-label') || ''} ${btn?.getAttribute?.('data-testid') || ''}`.toLowerCase();
+    if (btn && !btn.disabled && btn.getAttribute('aria-disabled') !== 'true' && !lbl.includes('stop') && isElementVisible(btn)) {
       fullClick(btn);
       return true;
     }
@@ -1451,13 +1462,25 @@ async function waitForClaudeResponse(initialCount, timeoutMs, baselineStreamDone
       }
 
       const sseFinished = sseStreamDoneAt > baselineStreamDoneAt;
-      const hasSendButton = !!document.querySelector('button[aria-label*="Send" i], fieldset button:not([disabled])');
+      const hasSendButton = !!document.querySelector(
+        'button[aria-label*="Send" i]:not([disabled]), button[data-testid*="send" i]:not([data-testid*="stop" i]):not([disabled])'
+      );
 
       if (hasStartedStreaming && !stopBtn && !sseGenerationActive && !isStillThinking) {
         if (currentText === lastText && currentText.length > 0) {
           stableCount++;
           const completionThreshold = sseFinished ? 1 : (isHeavyReasoning ? 5 : (hasSendButton ? 1 : 2));
           if (stableCount >= completionThreshold) {
+            if (currentText.length <= 360 && /\byou stopped (?:claude|this|the)(?:'|’)s? response\.?\s*$/i.test(currentText)) {
+              return {
+                success: false,
+                transientError: true,
+                errorClass: 'provider_transient_error',
+                error: 'response_stopped_prematurely: Claude generation stopped before completing response',
+                responseText: currentText,
+                chatUrl: window.location.href
+              };
+            }
             return {
               success: true,
               responseText: currentText,

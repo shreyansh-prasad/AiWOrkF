@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 import { resolveCliProvider } from './supervisor.js';
 import { estimateTokens } from '../core/context-compiler.js';
-import { runTask, consultDual } from '../core/orchestrator.js';
+import { runTask, consultDual, askDaemonHttp } from '../core/orchestrator.js';
+import { runInteractiveDialogue } from '../core/dialogue.js';
 
 const args = process.argv.slice(2);
 const isNew = args.includes('--new');
@@ -27,6 +28,9 @@ const allowVerbatim = args.includes('--allow-verbatim');
 const persistChat = args.includes('--persist');
 const ephemeralChat = args.includes('--ephemeral');
 const withTree = args.includes('--with-tree');
+const interactiveMode = args.includes('--interactive');
+const maxTurnsArg = args.find(a => a.startsWith('--max-turns='));
+const maxTurns = maxTurnsArg ? Math.max(1, Math.min(6, Number(maxTurnsArg.split('=')[1]) || 3)) : 3;
 const verifyArg = args.find(a => a.startsWith('--verify='));
 const maxRepairsArg = args.find(a => a.startsWith('--max-repairs='));
 const resumeIdx = args.indexOf('--resume');
@@ -87,15 +91,57 @@ try {
       files: filePaths,
       fullRepo,
       forceNewChat: isNew,
+      sessionKey,
       persist: persistChat,
       ephemeral: ephemeralChat ? true : (persistChat ? false : undefined),
       maxAutoHops,
       noBridge,
       noAutoStart
     });
-    console.log('=== CLAUDE SONNET 5.5 ===\n' + (dualRes.claude.ok ? dualRes.claude.responseText.trim() : `ERROR: ${dualRes.claude.error}`));
-    console.log('\n=== GEMINI NEON ===\n' + (dualRes.gemini.ok ? dualRes.gemini.responseText.trim() : `ERROR: ${dualRes.gemini.error}`));
+    if (Array.isArray(dualRes.alerts) && dualRes.alerts.length > 0) {
+      for (const alert of dualRes.alerts) console.error(alert);
+    }
+    console.log('=== CLAUDE SONNET 5.5 ===\n' + (dualRes.claude.ok ? dualRes.claude.responseText.trim() : `UNAVAILABLE: ${dualRes.claude.health?.alert || dualRes.claude.error}`));
+    console.log('\n=== GEMINI NEON ===\n' + (dualRes.gemini.ok ? dualRes.gemini.responseText.trim() : `UNAVAILABLE: ${dualRes.gemini.health?.alert || dualRes.gemini.error}`));
     if (!dualRes.ok) process.exit(1);
+    process.exit(0);
+  }
+
+  if (interactiveMode) {
+    const dlgRes = await runInteractiveDialogue({
+      question,
+      goal: goalText,
+      deliverable: deliverableText,
+      rawUserPrompt,
+      allowVerbatim,
+      provider: explicitProvider || 'claude',
+      mode,
+      files: filePaths,
+      maxTurns,
+      forceNewChat: isNew,
+      resumeConsultationId,
+      sessionKey,
+      persist: persistChat,
+      ephemeral: ephemeralChat ? true : (persistChat ? false : undefined),
+      noAutoStart,
+      askFn: (payload) => askDaemonHttp(payload)
+    });
+    if (Array.isArray(dlgRes.alerts) && dlgRes.alerts.length > 0) {
+      for (const alert of dlgRes.alerts) console.error(alert);
+    }
+    if (dlgRes.responseText) console.log(dlgRes.responseText.trim());
+    if (dlgRes.needsClarification) {
+      console.error(`\n[${dlgRes.status}] Consultation ${dlgRes.consultationId}${dlgRes.chatUrl ? ` (${dlgRes.chatUrl})` : ''}`);
+      if (Array.isArray(dlgRes.userQuestions) && dlgRes.userQuestions.length > 0) {
+        console.error('Questions needing your input:');
+        dlgRes.userQuestions.forEach((q, idx) => console.error(`  ${idx + 1}. ${q.text || q.query || q.path}`));
+      }
+      console.error(`Resume: node src/cli/ask.js --resume=${dlgRes.consultationId} "<your answers>"`);
+    }
+    if (!dlgRes.ok) {
+      console.error(`Error: ${dlgRes.error || dlgRes.status}`);
+      process.exit(1);
+    }
     process.exit(0);
   }
 
@@ -135,6 +181,10 @@ try {
   }
   if (outcome.provider === 'gemini' && !explicitEffort && !resumeConsultationId) {
     console.error(`[Neon Router] Auto-selected thinking level: ${(outcome.effort || 'medium').toUpperCase()}`);
+  }
+
+  if (Array.isArray(outcome.alerts) && outcome.alerts.length > 0) {
+    for (const alert of outcome.alerts) console.error(alert);
   }
 
   console.log((outcome.responseText || '').trim());

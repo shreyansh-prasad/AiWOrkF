@@ -15,13 +15,15 @@ Local Node.js/SQLite orchestration daemon + Manifest V3 Chrome extension that co
 | Coding agents silently overwrite past user-ratified behaviors or weaken regression tests after context compaction | `.locks/registry.json`, SHA-256 pinned `tests/locks/`, test-weakening linter, `lock preflight`, and Antigravity `PreToolUse` / `Stop` hooks | [lock.js](src/cli/lock.js), [lock-hook.js](src/cli/lock-hook.js), [.agents/hooks.json](.agents/hooks.json) |
 | Author models self-grade their own edits | Cross-agent verification gate (`author !== verifier`) + SQLite evidence ledger | [gate-runner.js](src/core/gate-runner.js), [evidence-ledger.js](src/core/evidence-ledger.js) |
 | Repeating failures and project decisions vanish across sessions | SQLite FTS5 episodic failure memory (`error_episodes`) + live `fs.watch` Obsidian vault indexer | [fts.js](src/storage/fts.js), [reconciler.js](src/core/reconciler.js), [ADR 0005](docs/decisions/0005-obsidian-canonical-sqlite-operational.md) |
+| Blind follow-ups, truncated/stopped replies, and silent Gemini errors waste runs and clutter history | Response-reactive Dynamic Prompting Engine (`analyzePeerResponse` + `buildReactiveFollowUpPrompt` + `runInteractiveDialogue`), boundary overlap stitching, explicit `[ALERT]` health gates, and Stop-control collision prevention | [dialogue.js](src/core/dialogue.js), [prompt-compiler.js](src/core/prompt-compiler.js), [gemini-content.js](extension/gemini-content.js), [content.js](extension/content.js) |
 
 ---
 
 ## 2. Capabilities & Features
 
-- **Dual-Provider Consultation & Orchestration:**
-  - Single-provider, `consultDual`, and `parallel: true` (`Promise.any`) racing across Claude Sonnet 5.5 (`low`/`medium`/`high`/`extra`) and Gemini Neon (`1M` context) via [orchestrator.js](src/core/orchestrator.js) and [advisor.js](src/core/advisor.js).
+- **Dual-Provider Consultation, Dynamic Prompting & Orchestration:**
+  - Single-provider, `consultDual`, `--interactive` (`runInteractiveDialogue`), and `parallel: true` (`Promise.any`) racing across Claude Sonnet 5.5 (`low`/`medium`/`high`/`extra`) and Gemini Neon (`1M` context) via [orchestrator.js](src/core/orchestrator.js), [dialogue.js](src/core/dialogue.js), and [advisor.js](src/core/advisor.js).
+  - Response-reactive two-way dialogue: encourages peers to ask clarifying questions back on the exact `SAME` chat thread (`brain.dialogue_step` / `--resume`), classifies replies (`COMPLETE_AND_CLEAR` | `NEEDS_CLARIFICATION` | `INCOMPLETE_OR_SHALLOW` | `UNAVAILABLE_OR_ERROR`), stitches boundary overlaps without duplicating indented lines or re-opened fences, and surfaces explicit `[ALERT] GEMINI NEON NOT USED` / `[ALERT] CLAUDE NOT USED` health warnings on CAPTCHA, quota, transient, or premature-stop failures.
   - Automatic clarification extraction (`<needs>`) with up to 5-hop pure-Node codebase triage ([clarification.js](src/core/clarification.js), [repo-explorer.js](src/core/repo-explorer.js)).
   - Bounded parallel hypothesis search (`runParallelHypotheses`) and difficulty/quota-aware escalation ladder (`effort-router.js`).
 - **Role-Aware Continuity & Delta Context:**
@@ -86,6 +88,7 @@ npm run status
 node src/cli/ask.js "Audit auth boundary in src/mcp/auth.js" --provider=claude --effort=high
 node src/cli/ask.js "Trace cross-module dependencies" --provider=gemini --effort=neon
 node src/cli/ask.js "Compare architecture approaches" --dual
+node src/cli/ask.js "Design session recovery" --interactive --max-turns=3 --provider=claude
 ```
 
 ### Verification & Lock Commands
@@ -97,7 +100,7 @@ npm run locks:verify
 # Run preflight before >=25-line edits on guarded files
 npm run locks:preflight extension/content.js
 
-# Run full sandboxed test suite (251/251 passing sequentially)
+# Run full sandboxed test suite
 node --test --test-concurrency=1 tests/*.test.js tests/locks/*.test.js
 
 # Run cross-repo ClaudeSwitch failover suite (requires sibling C:\Projects\claudeswitch)
@@ -118,12 +121,12 @@ node --test tests/claudeswitch-failover.test.js
 ## 6. Repository Map & Documentation
 
 ```text
-src/core/         # Orchestrator, state machines, circuit breaker, quota/effort routers, context compiler, gate runner
+src/core/         # Orchestrator, dialogue engine, state machines, circuit breaker, quota/effort routers, context compiler, gate runner
 src/cli/          # daemon, daemon-worker, supervisor, ask, lock, lock-hook, scaffold, accounts, tunnel
 src/mcp/          # antigravity-server (stdio), remote-server (HTTP/WS), auth, rbac-filter, ws-hub
 src/storage/      # schema.sql, db.js (node:sqlite), threads.js, pod-cache.js, fts.js, vault.js
 extension/        # Manifest V3 Chrome bridge (background, content, gemini-content, handoff-ui, popup)
-tests/            # 44 unit/integration/stress suites + tests/locks/ pinned lock contracts
+tests/            # Unit/integration/stress suites + tests/locks/ pinned lock contracts
 .locks/           # Human-ratified behavioral lock registry (registry.json)
 docs/decisions/   # Append-only ADRs (0001–0012)
 ```

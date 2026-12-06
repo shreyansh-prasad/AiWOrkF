@@ -14,6 +14,11 @@ import { getActiveThread } from '../storage/threads.js';
 import { computePodCacheKey, getPodCache } from '../storage/pod-cache.js';
 import { runTask, consultDual, askDaemonHttp } from '../core/orchestrator.js';
 import {
+  analyzePeerResponse,
+  buildReactiveFollowUpPrompt,
+  formatProviderHealthAlert
+} from '../core/dialogue.js';
+import {
   getInboundHandoff,
   listInboundHandoffs,
   assertWorkspaceMatch,
@@ -121,14 +126,31 @@ class AntigravityMCPServer {
         },
         {
           name: 'brain.reply_consultation',
-          description: 'Send user answers or proposal feedback on the exact same Claude/Gemini thread',
+          description: 'Send user answers or proposal feedback on the exact same Claude/Gemini thread (pass wait:true for synchronous response)',
           inputSchema: {
             type: 'object',
             properties: {
               consultationId: { type: 'string', description: 'Parent consultation ID requesting input or proposal review' },
               replyText: { type: 'string', description: 'User answers, clarifications, or modifications' },
               mode: { type: 'string', description: 'Optional next mode override (edit|analysis|propose)' },
-              provider: { type: 'string', description: 'Optional provider override (claude|gemini)' }
+              provider: { type: 'string', description: 'Optional provider override (claude|gemini)' },
+              wait: { type: 'boolean', description: 'If true, dispatch synchronously via daemon and wait for the next response' }
+            },
+            required: ['consultationId', 'replyText']
+          }
+        },
+        {
+          name: 'brain.dialogue_step',
+          description: 'Send a dynamic response-reactive follow-up or clarifying answer on the exact SAME Claude/Gemini thread, analyze the next reply for clarity/completeness, and report explicit provider health.',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              consultationId: { type: 'string', description: 'Parent consultation ID on the active thread' },
+              replyText: { type: 'string', description: 'Response-specific answers, counter-questions, or follow-up prompt' },
+              mode: { type: 'string', description: 'Optional mode override (analysis|edit|propose)' },
+              provider: { type: 'string', description: 'Optional provider override (claude|gemini)' },
+              goal: { type: 'string', description: 'Optional overarching goal for clarity/completeness checking' },
+              deliverable: { type: 'string', description: 'Optional expected deliverable specification' }
             },
             required: ['consultationId', 'replyText']
           }
@@ -324,6 +346,9 @@ class AntigravityMCPServer {
 
         case 'brain.reply_consultation':
           return await this.replyConsultation(args);
+
+        case 'brain.dialogue_step':
+          return await this.dialogueStep(args);
         
         case 'brain.list_tasks':
           return await this.listTasks(args);
@@ -471,6 +496,9 @@ class AntigravityMCPServer {
   }
 
   async replyConsultation(args) {
+    if (args?.wait === true) {
+      return await this.dialogueStep(args);
+    }
     const { consultationId, replyText, mode, provider } = args;
     const db = getDatabase();
     const parent = db.prepare('SELECT * FROM consultations WHERE id = ?').get(consultationId);
@@ -519,6 +547,87 @@ class AntigravityMCPServer {
         text: `✅ Follow-up queued: ${child.id}\nThread: ${threadId}\nChat URL: ${chatUrl || 'pending active tab'}\nStatus: ${child.status}`
       }]
     };
+  }
+
+  async dialogueStep(args) {
+    const { consultationId, replyText, mode, provider, goal = '', deliverable = '' } = args;
+    const db = getDatabase();
+    const parent = db.prepare('SELECT * FROM consultations WHERE id = ?').get(consultationId);
+    if (!parent) {
+      throw new Error(`Consultation not found: ${consultationId}`);
+    }
+
+    let pSnap = {};
+    let pMeta = {};
+    try { pSnap = JSON.parse(parent.context_snapshot || '{}'); } catch {}
+    try { pMeta = JSON.parse(parent.response_metadata || '{}'); } catch {}
+
+    const resolvedProvider = (provider || pMeta.provider || pSnap.provider || 'claude').toLowerCase() === 'gemini' ? 'gemini' : 'claude';
+    const resumeMode = mode || pMeta.mode || (pSnap.mode === 'propose' ? 'edit' : pSnap.mode) || 'analysis';
+    const compiledReply = compileClarificationReply({
+      consultationId,
+      userReply: replyText,
+      resumeMode,
+      provider: resolvedProvider
+    });
+
+    try {
+      const outcome = await this.askFn({
+        question: compiledReply,
+        provider: resolvedProvider,
+        mode: resumeMode,
+        resumeConsultationId: consultationId,
+        maxAutoHops: 5,
+        noBridge: true,
+        modelPreference: resolvedProvider === 'gemini' ? 'Neon' : undefined
+      });
+      const analysis = analyzePeerResponse({
+        provider: outcome?.provider || resolvedProvider,
+        responseText: outcome?.responseText || '',
+        goal,
+        deliverable,
+        mode: resumeMode,
+        error: outcome && outcome.success === false ? (outcome.error || 'Provider failed') : null,
+        errorClass: outcome?.errorClass || null,
+        chatUrl: outcome?.chatUrl || pMeta.chatUrl || null
+      });
+      const suggestedFollowUp = analysis.outcomeClass === 'INCOMPLETE_OR_SHALLOW'
+        ? buildReactiveFollowUpPrompt({
+            provider: resolvedProvider,
+            previousResponse: outcome?.responseText || '',
+            analysis,
+            goal,
+            deliverable
+          })
+        : '';
+
+      const lines = [
+        analysis.health?.alert ? `⚠️ ${analysis.health.alert}` : null,
+        `[${analysis.outcomeClass}] Consultation ${outcome?.consultationId || consultationId} (${resolvedProvider})`,
+        outcome?.chatUrl ? `Chat URL: ${outcome.chatUrl}` : null,
+        analysis.questionsForAntigravity?.length
+          ? `Questions from peer:\n${analysis.questionsForAntigravity.map((q, idx) => `${idx + 1}. ${q.text || q.query || q.path}`).join('\n')}`
+          : null,
+        suggestedFollowUp ? `\nSuggested Reactive Follow-Up:\n${suggestedFollowUp}` : null,
+        outcome?.responseText ? `\n${outcome.responseText}` : null
+      ].filter(Boolean);
+
+      return { content: [{ type: 'text', text: lines.join('\n') }] };
+    } catch (err) {
+      const errHealth = formatProviderHealthAlert({
+        provider: resolvedProvider,
+        ok: false,
+        errorClass: err?.errorClass || null,
+        error: err?.message || String(err),
+        chatUrl: err?.chatUrl || pMeta.chatUrl || null
+      });
+      return {
+        content: [{
+          type: 'text',
+          text: `⚠️ ${errHealth.alert}\nParent Consultation: ${consultationId}`
+        }]
+      };
+    }
   }
 
   async validateAndApplyConsultationEdits(args) {
@@ -670,11 +779,14 @@ class AntigravityMCPServer {
   async runAutomatedTask(args) {
     const res = await runTask(args);
     const lines = [
-      `[${res.status || (res.ok ? 'DONE' : 'FAILED')}] Provider: ${res.provider || 'auto'} (verified=${Boolean(res.verified)}, repairs=${res.repairsUsed || 0})`,
+      res.alerts?.length ? res.alerts.map(a => `⚠️ ${a}`).join('\n') : null,
+      `[${res.status || (res.ok ? 'DONE' : 'FAILED')}] Provider: ${res.provider || 'auto'} (verified=${Boolean(res.verified)}, turns=${res.turnsUsed || 1}, repairs=${res.repairsUsed || 0})`,
       res.quotaPlan ? `Quota: ${res.quotaPlan.zone} (${res.quotaPlan.remainingPct ?? '?'}% left) — ${res.quotaPlan.reason}` : null,
       res.chatUrl ? `Chat URL: ${res.chatUrl}` : null,
+      res.consultationId ? `Consultation ID: ${res.consultationId}` : null,
       res.filesModified?.length ? `Modified: ${res.filesModified.join(', ')}` : null,
       res.error ? `Error: ${res.error}` : null,
+      res.userQuestions?.length ? `Questions from peer:\n${res.userQuestions.map((q, idx) => `${idx + 1}. ${q.text || q.query || q.path}`).join('\n')}` : null,
       res.proposal ? `Proposal:\n${res.proposal}` : null,
       res.responseText ? `\n${res.responseText}` : null
     ].filter(Boolean);
@@ -685,12 +797,23 @@ class AntigravityMCPServer {
 
   async consultDualModels(args) {
     const res = await consultDual(args);
+    const alertBlock = Array.isArray(res.alerts) && res.alerts.length > 0
+      ? `⚠️ PROVIDER HEALTH ALERTS\n${res.alerts.map(a => `- ${a}`).join('\n')}\n`
+      : null;
+    const formatSection = (title, entry) => {
+      const metaLine = entry.ok
+        ? `Status: ${entry.status || 'DONE'} | Turns: ${entry.turnsUsed || 1}${entry.chatUrl ? ` | Chat: ${entry.chatUrl}` : ''}${entry.consultationId ? ` | ID: ${entry.consultationId}` : ''}`
+        : `Unavailable: ${entry.error}`;
+      const qs = entry.questionsForAntigravity?.length
+        ? `\nQuestions from peer:\n${entry.questionsForAntigravity.map((q, i) => `${i + 1}. ${q.text || q.query || q.path}`).join('\n')}`
+        : '';
+      return `${title}\n${metaLine}${qs}\n\n${entry.ok ? (entry.responseText || '') : (entry.health?.alert || entry.error || '')}`;
+    };
     const lines = [
-      '## Claude Sonnet 5.5',
-      res.claude.ok ? (res.claude.responseText || '') : `Unavailable: ${res.claude.error}`,
-      '\n## Gemini Neon',
-      res.gemini.ok ? (res.gemini.responseText || '') : `Unavailable: ${res.gemini.error}`
-    ];
+      alertBlock,
+      formatSection('## Claude Sonnet 5.5', res.claude),
+      formatSection('## Gemini Neon', res.gemini)
+    ].filter(Boolean);
     return {
       content: [{ type: 'text', text: lines.join('\n\n') }]
     };

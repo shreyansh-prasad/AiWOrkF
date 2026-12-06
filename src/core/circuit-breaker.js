@@ -12,6 +12,12 @@ export const TRANSIENT_PROVIDER_ERROR_PATTERNS = [
   /^request failed due to (?:a )?temporary (?:server )?error\.?$/i
 ];
 
+export const INTERRUPTED_RESPONSE_PATTERNS = [
+  /\byou stopped (?:claude|this|the|gemini)(?:'|’)s? response\.?\s*$/i,
+  /^response (?:was )?stopped(?: prematurely)?\.?$/i,
+  /^(?:sorry[,!.]*|error[,!.]*|oops[,!.]*)$/i
+];
+
 export const RATE_LIMIT_PROVIDER_PATTERNS = [
   /reached your (?:message |usage |daily )?limit/i,
   /too many requests/i,
@@ -65,6 +71,19 @@ export function classifyProviderErrorText(text, opts = {}) {
           errorClass: 'transient',
           retryable: true,
           reason: 'provider_transient_error'
+        };
+      }
+    }
+  }
+
+  if (singleText.length <= 320 && cleanedLines.length <= 4 && !hasStructuredResult) {
+    for (const pat of INTERRUPTED_RESPONSE_PATTERNS) {
+      if (pat.test(singleText)) {
+        return {
+          isError: true,
+          errorClass: 'transient',
+          retryable: true,
+          reason: 'response_stopped_prematurely'
         };
       }
     }

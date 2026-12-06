@@ -13,6 +13,7 @@ import { formatRepoTree } from '../core/repo-explorer.js';
 import { compileClarificationReply, injectInteractiveBridgeHint, lintPeerPrompt } from '../core/prompt-compiler.js';
 import { getActiveThread, getRecentActiveThread, recordThreadTurn, retireThread, decideChatLifecycle } from '../storage/threads.js';
 import { classifyProviderErrorText, computeRequestSignature, FailureCircuitBreaker } from '../core/circuit-breaker.js';
+import { formatProviderHealthAlert } from '../core/dialogue.js';
 import { discoverProjects, createInboundHandoff, listInboundHandoffs, DEFAULT_PROJECTS_ROOT } from '../core/reverse-handoff.js';
 import { WebSocketHub } from './ws-hub.js';
 
@@ -494,25 +495,54 @@ export class RemoteMCPServer {
             if (urlPath === '/api/fail') {
               const { consultationId, reason, provider, errorClass, transientError, deadThread } = data;
               if (consultationId) {
+                const db = getDatabase();
+                const effErrClass = errorClass || (transientError ? 'provider_transient_error' : 'execution_failed');
+                const isCaptchaOrAuth = effErrClass === 'captcha_gated' || effErrClass === 'auth_required';
+                let preSnap = {};
+                const preRow = db.prepare('SELECT provider, context_snapshot FROM consultations WHERE id = ?').get(consultationId);
+                if (preRow?.context_snapshot) {
+                  try { preSnap = JSON.parse(preRow.context_snapshot); } catch {}
+                }
+                const normProv = (provider || preRow?.provider || 'claude').toLowerCase() === 'gemini' ? 'gemini' : 'claude';
+                const threadRow = preSnap.threadId ? getActiveThread(preSnap.threadId) : null;
+                const isDeadTurn1 = Boolean(deadThread || isCaptchaOrAuth || (!preSnap.continueChat && (!threadRow || (threadRow.turn_count || 0) === 0)));
+
                 const failed = failConsultation(consultationId, reason || 'execution_failed', {
-                  errorClass: errorClass || (transientError ? 'provider_transient_error' : 'execution_failed'),
+                  errorClass: effErrClass,
                   transientError: Boolean(transientError),
-                  deadThread: Boolean(deadThread)
+                  deadThread: isDeadTurn1
                 });
-                const normProv = (provider || failed?.provider || 'claude').toLowerCase() === 'gemini' ? 'gemini' : 'claude';
-                let snap = {};
+                let snap = preSnap;
                 if (failed?.context_snapshot) {
                   try { snap = JSON.parse(failed.context_snapshot); } catch {}
                 }
-                if (deadThread || String(reason || '').includes('thread_continuity_broken')) {
+                if (isDeadTurn1 || String(reason || '').includes('thread_continuity_broken')) {
                   if (snap.threadId) {
-                    try { retireThread(snap.threadId, { state: 'dead', errorClass: errorClass || 'permanent' }); } catch {}
+                    try { retireThread(snap.threadId, { state: 'dead', errorClass: effErrClass }); } catch {}
                   }
                   if (snap.chatUrl) {
-                    try { retireThread(snap.chatUrl, { state: 'dead', errorClass: errorClass || 'permanent' }); } catch {}
+                    try { retireThread(snap.chatUrl, { state: 'dead', errorClass: effErrClass }); } catch {}
                   }
                 }
-                if (transientError || /provider_transient_error|timeout/i.test(String(reason || ''))) {
+                if (isCaptchaOrAuth) {
+                  const nowSec = Math.floor(Date.now() / 1000);
+                  const gateMsg = reason || (effErrClass === 'captcha_gated'
+                    ? 'CAPTCHA_GATED: Gemini Web hit verification gate (/sorry/index)'
+                    : 'AUTH_REQUIRED: Provider session is signed out');
+                  try {
+                    this.circuitBreaker.recordFailure({
+                      provider: normProv,
+                      requestHash: snap.requestHash || null,
+                      topicHash: snap.topicHash || null,
+                      errorClass: effErrClass
+                    });
+                  } catch {}
+                  setProviderLaneState(normProv, {
+                    state: 'COOLDOWN',
+                    cooldownUntil: nowSec + 120,
+                    lastError: gateMsg
+                  });
+                } else if (transientError || /provider_transient_error|timeout/i.test(String(reason || ''))) {
                   const breakerState = this.circuitBreaker.recordFailure({
                     provider: normProv,
                     requestHash: snap.requestHash || null,
@@ -714,11 +744,12 @@ export class RemoteMCPServer {
                 chatActionReason = 'explicit_resume';
                 skipCache = true;
 
-                if (!question.includes('<clarification_reply') && !question.includes('<consultation')) {
+                if (!question.includes('<clarification_reply') && !question.includes('<consultation') && !question.includes('# Prior Response Anchor')) {
                   currentQuestion = compileClarificationReply({
                     consultationId: resumeConsultationId,
                     userReply: question,
-                    resumeMode: resolvedMode
+                    resumeMode: resolvedMode,
+                    provider: normProvider
                   });
                 }
                 if (!data.forceEffort) {
@@ -766,14 +797,15 @@ export class RemoteMCPServer {
                   ? (existingThread.turn_count || 1) + 1
                   : 1;
                 const wantTree = includeTree === true
-                  || (includeTree !== false && (resolvedMode === 'edit' || /\b(?:repo|repository|codebase|inspect|outline|src\/|extension\/|\.(?:js|ts|py|sql|json))\b/i.test(question)));
+                  || (includeTree !== false && (resolvedMode === 'edit' || /\b(?:repo-explorer|codebase|outline|src\/|extension\/|tests\/|[a-z0-9_.-]+\.(?:js|ts|py|sql|json))\b/i.test(question)));
                 const repoTree = (!noBridge && turnIndex === 1 && wantTree)
                   ? formatRepoTree(repoRoot, { maxEntries: normProvider === 'gemini' ? 250 : 120 })
                   : '';
                 currentQuestion = injectInteractiveBridgeHint(currentQuestion, {
                   turnIndex,
                   noBridge: Boolean(noBridge),
-                  repoTree
+                  repoTree,
+                  provider: normProvider
                 });
               }
 
@@ -790,6 +822,41 @@ export class RemoteMCPServer {
                           }).toLowerCase()
                         : 'low'));
               const resolvedModel = modelPreference || quotaPlan?.modelPreference || (normProvider === 'gemini' ? 'Neon' : undefined);
+              const activeLaneCheck = getProviderLaneStates()[normProvider];
+              const laneNowSec = Math.floor(Date.now() / 1000);
+              const inActiveCooldown = Boolean(
+                activeLaneCheck && activeLaneCheck.state === 'COOLDOWN' && activeLaneCheck.cooldownUntil && Number(activeLaneCheck.cooldownUntil) > laneNowSec
+              );
+              const isGeminiExhausted = Boolean(
+                normProvider === 'gemini' &&
+                !data.ignoreQuotaGate &&
+                activeLaneCheck?.quota?.rateLimited === true &&
+                activeLaneCheck?.quota?.neonAvailable === false
+              );
+              if (inActiveCooldown || isGeminiExhausted) {
+                const errMsg = activeLaneCheck?.lastError || (isGeminiExhausted ? 'Gemini Neon rate limit reached (EXHAUSTED)' : `${normProvider} lane is in cooldown`);
+                const errCls = /captcha/i.test(errMsg) ? 'captcha_gated' : (/auth|sign/i.test(errMsg) ? 'auth_required' : 'rate_limit');
+                const laneHealth = formatProviderHealthAlert({
+                  provider: normProvider,
+                  ok: false,
+                  errorClass: errCls,
+                  error: errMsg,
+                  chatUrl: activeChatUrl
+                });
+                sendJson(503, {
+                  success: false,
+                  status: 'FAILED',
+                  errorClass: errCls,
+                  provider: normProvider,
+                  retryAfterMs: inActiveCooldown
+                    ? Math.max(5000, (Number(activeLaneCheck.cooldownUntil) - laneNowSec) * 1000)
+                    : 120000,
+                  error: laneHealth.alert || errMsg,
+                  health: laneHealth,
+                  alerts: laneHealth.alert ? [laneHealth.alert] : []
+                });
+                return;
+              }
               const startTime = Date.now();
               const autoResolved = [];
               let hop = 0;
@@ -868,6 +935,13 @@ export class RemoteMCPServer {
                     failMeta = JSON.parse(rowFail?.response_metadata || '{}');
                   } catch {}
                   const errClass = failMeta.errorClass || (turnOutcome.statusCode === 504 ? 'timeout' : 'execution_failed');
+                  const errHealth = formatProviderHealthAlert({
+                    provider: normProvider,
+                    ok: false,
+                    errorClass: errClass,
+                    error: turnOutcome.error,
+                    chatUrl: failMeta.chatUrl || activeChatUrl || null
+                  });
                   if (resolveInflight) {
                     this.inFlightRequests.delete(queryHash);
                     resolveInflight({
@@ -875,6 +949,8 @@ export class RemoteMCPServer {
                       status: 'FAILED',
                       errorClass: errClass,
                       error: turnOutcome.error,
+                      health: errHealth,
+                      alerts: errHealth.alert ? [errHealth.alert] : [],
                       consultationId: consult.id
                     });
                   }
@@ -885,6 +961,8 @@ export class RemoteMCPServer {
                     transientError: Boolean(failMeta.transientError),
                     chatUrl: failMeta.chatUrl || activeChatUrl || null,
                     error: turnOutcome.error,
+                    health: errHealth,
+                    alerts: errHealth.alert ? [errHealth.alert] : [],
                     consultationId: consult.id
                   });
                   return;
@@ -952,7 +1030,8 @@ export class RemoteMCPServer {
                     currentQuestion = compileClarificationReply({
                       consultationId: consult.id,
                       codeContext: resolution.formattedContext,
-                      resumeMode: resolvedMode
+                      resumeMode: resolvedMode,
+                      provider: normProvider
                     });
                     effectiveForceNewChat = false;
                     effectiveContinueChat = true;

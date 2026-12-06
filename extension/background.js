@@ -46,6 +46,26 @@ function normalizeProvider(p) {
   return String(p || 'claude').toLowerCase() === 'gemini' ? 'gemini' : 'claude';
 }
 
+function classifyTabAuthOrCaptchaUrl(rawUrl = '') {
+  const u = String(rawUrl || '').toLowerCase();
+  if (!u) return null;
+  if (u.includes('google.com/sorry') || u.includes('/sorry/index') || u.includes('recaptcha') || u.includes('arkoselabs') || u.includes('challenges.cloudflare.com')) {
+    return {
+      errorClass: 'captcha_gated',
+      deadThread: true,
+      error: `CAPTCHA_GATED: Provider tab hit verification gate (${rawUrl}). Solve it manually in Chrome; BK will not auto-bypass.`
+    };
+  }
+  if (u.includes('accounts.google.com') || u.includes('claude.ai/login') || u.includes('consent.google.com')) {
+    return {
+      errorClass: 'auth_required',
+      deadThread: true,
+      error: `AUTH_REQUIRED: Provider tab redirected to sign-in/consent (${rawUrl}). Sign in manually in Chrome.`
+    };
+  }
+  return null;
+}
+
 function isSmokeTestConsultation(consultation = {}) {
   if (!consultation || consultation.persist || consultation.sessionKey || consultation.taskId) return false;
   const text = `${consultation.title || ''}\n${consultation.question || ''}`.trim();
@@ -570,6 +590,26 @@ async function handleConsultation(consultation) {
     }
     remoteBgTrace(`[${provider}] Using tab ${providerTab.id} (${providerTab.url || 'loading'})`);
 
+    const gateCheck = classifyTabAuthOrCaptchaUrl(providerTab.url || providerTab.pendingUrl || '');
+    if (gateCheck) {
+      remoteBgTrace(`[${provider}] Pre-flight gate detected: ${gateCheck.errorClass} (${providerTab.url})`);
+      markLaneCooldown(provider, 120000);
+      await safeFetchJson(`${BRAIN_API_BASE}/api/fail`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          consultationId: consultation.id,
+          provider,
+          reason: gateCheck.error,
+          errorClass: gateCheck.errorClass,
+          transientError: false,
+          deadThread: true,
+          chatUrl: providerTab.url || null
+        })
+      });
+      return;
+    }
+
     // Ping tab with 2s timeout to check if content script is active; if not, reload tab cleanly
     let pingRes = await sendTabMessageSafe(providerTab.id, { type: 'PING' }, 2000);
     let pingOk = !!(pingRes && pingRes.alive);
@@ -703,7 +743,9 @@ async function handleConsultation(consultation) {
         body: JSON.stringify({
           consultationId: consultation.id,
           provider,
-          reason: result.error || 'ModelNotFound: "Neon" not selectable in Gemini'
+          reason: result.error || 'ModelNotFound: "Neon" not selectable in Gemini',
+          errorClass: 'model_not_found',
+          deadThread: !consultation.continueChat
         })
       });
     } else if (result && result.rateLimited) {
@@ -737,8 +779,12 @@ async function handleConsultation(consultation) {
     } else {
       const errorMsg = (result && result.error) || 'Execution paused';
       const isTransient = Boolean(result && result.transientError);
-      const isDeadThread = Boolean(result && result.deadThread);
+      const isGate = result?.errorClass === 'captcha_gated' || result?.errorClass === 'auth_required';
+      const isDeadThread = Boolean(result && (result.deadThread || isGate));
       const errClass = (result && result.errorClass) || (isTransient ? 'provider_transient_error' : 'execution_failed');
+      if (isGate) {
+        markLaneCooldown(provider, 120000);
+      }
       const attempts = (attemptCounts.get(consultation.id) || 0) + 1;
       attemptCounts.set(consultation.id, attempts);
 
@@ -755,7 +801,7 @@ async function handleConsultation(consultation) {
           await chrome.tabs.remove(failedTabId).catch(() => {});
         }
       }
-      updateBadge('ERR', '#ef4444');
+      updateBadge(isGate ? 'GATE' : 'ERR', '#ef4444');
       await safeFetchJson(`${BRAIN_API_BASE}/api/fail`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -769,13 +815,13 @@ async function handleConsultation(consultation) {
           chatUrl: (result && result.chatUrl) || null
         })
       });
-      const shouldCleanupDeadTurn1 = isTransient && !consultation.continueChat;
-      if (shouldCleanupDeadTurn1 || consultation.ephemeral === true || isSmokeTestConsultation(consultation)) {
-        sendTabMessageSafe(providerTab.id, {
+      const shouldCleanupDeadTurn1 = isTransient && !consultation.continueChat && !(result && result.cleanedDeadChat);
+      if (!isGate && (shouldCleanupDeadTurn1 || consultation.ephemeral === true || isSmokeTestConsultation(consultation))) {
+        await sendTabMessageSafe(providerTab.id, {
           type: 'CLEANUP_EPHEMERAL',
           cleanupFailed: shouldCleanupDeadTurn1,
           chatUrl: (result && result.chatUrl) || null
-        }, 3000).catch(() => {});
+        }, 5000).catch(() => {});
       }
       setTimeout(updateGlobalBadge, 5000);
     }
@@ -1012,6 +1058,22 @@ async function dispatchToProviderTab(tabId, consultation, scriptFile = 'content.
           const err = chrome.runtime.lastError;
           if (err) {
             const errMsg = err.message || 'Connection error';
+            let tabGate = null;
+            if (chrome.tabs && typeof chrome.tabs.get === 'function') {
+              try {
+                const liveTab = await withTimeout(chrome.tabs.get(tabId), 1500, 'tabs.get(gate)');
+                tabGate = classifyTabAuthOrCaptchaUrl(liveTab?.url || liveTab?.pendingUrl || '');
+              } catch {}
+            }
+            if (tabGate) {
+              finish({
+                error: tabGate.error,
+                errorClass: tabGate.errorClass,
+                deadThread: true,
+                chatUrl: null
+              });
+              return;
+            }
             if (attempt < retries) {
               await ensureContentScriptInjected(tabId, scriptFile);
               setTimeout(() => trySend(attempt + 1), 800);
@@ -1144,16 +1206,6 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             return fireEnter() ? { ok: true, method: 'main_enter' } : { ok: false, error: 'no_editor' };
           }
           if (pasteMode === 'click_send') {
-            const sendSelector = [
-              'button[aria-label="Send message"]',
-              'button[aria-label="Send Message"]',
-              'button[data-test-id="send-button"]',
-              'button.send-button',
-              'button[data-testid*="send" i]:not([data-testid*="feedback" i])',
-              'button[aria-label*="Send" i]:not([aria-label*="feedback" i])',
-              'fieldset button[type="submit"]',
-              'form button[type="submit"]'
-            ].join(', ');
             const isBtnVisible = (el) => {
               if (!el || el.getAttribute('aria-hidden') === 'true') return false;
               const style = window.getComputedStyle(el);
@@ -1161,8 +1213,32 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
               const rect = el.getBoundingClientRect();
               return rect.width > 0 && rect.height > 0;
             };
+            const stopEls = Array.from(document.querySelectorAll('button[aria-label*="Stop" i], button[data-testid*="stop" i], button[data-test-id*="stop" i], [data-is-streaming="true"]'));
+            const activeStop = stopEls.find((el) => {
+              if (!isBtnVisible(el)) return false;
+              if (el.getAttribute('data-is-streaming') === 'true') return true;
+              const lbl = `${el.getAttribute('aria-label') || ''} ${el.getAttribute('data-testid') || ''} ${el.getAttribute('data-test-id') || ''}`.toLowerCase();
+              return lbl.includes('stop');
+            });
+            if (activeStop) {
+              return { ok: true, skippedAlreadyStreaming: true };
+            }
+            const sendSelector = [
+              'button[aria-label="Send message"]',
+              'button[aria-label="Send Message"]',
+              'button[data-test-id="send-button"]',
+              'button.send-button',
+              'button[data-testid*="send" i]:not([data-testid*="feedback" i]):not([data-testid*="stop" i]):not([aria-label*="Stop" i])',
+              'button[aria-label*="Send" i]:not([aria-label*="feedback" i]):not([aria-label*="Stop" i])',
+              'fieldset button[type="submit"]:not([aria-label*="Stop" i]):not([data-testid*="stop" i]):not([data-test-id*="stop" i])',
+              'form button[type="submit"]:not([aria-label*="Stop" i]):not([data-testid*="stop" i]):not([data-test-id*="stop" i])'
+            ].join(', ');
             const candidates = Array.from(document.querySelectorAll(sendSelector)).filter(isBtnVisible);
-            const btn = candidates.find((el) => !el.disabled && el.getAttribute('aria-disabled') !== 'true') || null;
+            const btn = candidates.find((el) => {
+              if (el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
+              const lbl = `${el.getAttribute('aria-label') || ''} ${el.getAttribute('data-testid') || ''} ${el.getAttribute('data-test-id') || ''}`.toLowerCase();
+              return !lbl.includes('stop');
+            }) || null;
             if (btn) {
               try { btn.scrollIntoView({ block: 'center', inline: 'center' }); } catch {}
               const r = btn.getBoundingClientRect();

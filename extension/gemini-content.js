@@ -66,7 +66,7 @@ var GEMINI_SELECTORS = {
     'div[class*="markdown"]'
   ],
   thinkingContainers: 'model-thoughts, [data-test-id*="thought" i], .thoughts-container, .thinking-panel',
-  actionToolbar: 'message-actions, button[aria-label*="Copy" i], button[data-test-id="copy-button"], button[aria-label*="Good response" i], button[aria-label*="Bad response" i]',
+  actionToolbar: 'message-actions, button[data-test-id="copy-button"], button[aria-label*="Good response" i], button[aria-label*="Bad response" i]',
   uploadSpinner: '[role="progressbar"], mat-progress-spinner, mat-spinner, .loading-spinner',
   attachmentChip: '[data-test-id*="file" i], .file-chip, .attachment-chip, [aria-label*="brain-context" i], [aria-label*="context_bundle" i]',
   sidebarRoot: 'mat-sidenav, side-navigation-content, nav, bard-sidenav',
@@ -216,7 +216,69 @@ function findGeminiModelPicker() {
   }) || null;
 }
 
-async function selectGeminiModel(targetModel = 'Neon') {
+function hasCompleteGeminiActionToolbar(responseEl) {
+  if (!responseEl || typeof responseEl.querySelectorAll !== 'function') return false;
+  if (responseEl.querySelector && responseEl.querySelector('message-actions, button[aria-label*="Good response" i], button[aria-label*="Bad response" i]')) {
+    return true;
+  }
+  const copyButtons = Array.from(responseEl.querySelectorAll('button[data-test-id="copy-button"], button[aria-label*="Copy" i]') || []);
+  return copyButtons.some((btn) => {
+    const aria = (btn.getAttribute?.('aria-label') || '').toLowerCase();
+    if (aria.includes('copy code')) return false;
+    if (btn.closest && btn.closest('pre, code, code-block, .code-block')) return false;
+    return true;
+  });
+}
+
+function shouldFallbackFromFastToNeon({ targetModel = 'Neon', activeLabel = '', seenOptions = [], allowModelFallback = true } = {}) {
+  if (String(targetModel || '').toLowerCase() !== 'fast') return false;
+  if (!allowModelFallback) return false;
+  if (!isExactNeonLabel(activeLabel, 'Neon')) return false;
+  const opts = Array.isArray(seenOptions) ? seenOptions.map(s => String(s || '').toLowerCase()) : [];
+  const hasThinkingOnly = opts.length === 0 || opts.every(o => o.includes('thinking') || o === 'low' || o === 'medium' || o === 'high');
+  return hasThinkingOnly;
+}
+
+function classifyGeminiPageGate() {
+  try {
+    const href = (typeof window !== 'undefined' && window.location && window.location.href) ? window.location.href : '';
+    const lowerUrl = href.toLowerCase();
+    if (lowerUrl.includes('google.com/sorry') || lowerUrl.includes('/sorry/index') || lowerUrl.includes('recaptcha')) {
+      return {
+        gated: true,
+        errorClass: 'captcha_gated',
+        deadThread: true,
+        error: `CAPTCHA_GATED: Gemini Web hit Google verification (${href}). Solve manually in Chrome.`
+      };
+    }
+    if (lowerUrl.includes('accounts.google.com') || lowerUrl.includes('consent.google.com')) {
+      return {
+        gated: true,
+        errorClass: 'auth_required',
+        deadThread: true,
+        error: `AUTH_REQUIRED: Gemini Web requires Google sign-in (${href}).`
+      };
+    }
+    if (typeof document !== 'undefined' && document.body) {
+      const signInBtn = Array.from(document.querySelectorAll('a, button')).find(el => {
+        if (!isElementVisible(el)) return false;
+        return /^sign in$/i.test((el.innerText || '').trim());
+      });
+      if (signInBtn && !queryFirstVisible(GEMINI_SELECTORS.editor)) {
+        return {
+          gated: true,
+          errorClass: 'auth_required',
+          deadThread: true,
+          error: 'AUTH_REQUIRED: Gemini Web is signed out (Sign in button active).'
+        };
+      }
+    }
+  } catch {}
+  return { gated: false };
+}
+
+async function selectGeminiModel(targetModel = 'Neon', opts = {}) {
+  const allowModelFallback = opts.allowModelFallback !== false;
   console.log(`[AI Brain Bridge] [Gemini] Checking model picker for strict "${targetModel}"...`);
   let pickerBtn = null;
   const deadline = Date.now() + 15000;
@@ -299,6 +361,10 @@ async function selectGeminiModel(targetModel = 'Neon') {
     const seenOptions = listVisibleMenuLabels();
     remoteTrace(`Picker menu options seen: ${JSON.stringify(seenOptions)}`);
     try { document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true })); } catch {}
+    if (shouldFallbackFromFastToNeon({ targetModel, activeLabel: initialLabel, seenOptions, allowModelFallback })) {
+      remoteTrace(`Downgraded "Fast" unavailable in Neon-only menu (${JSON.stringify(seenOptions)}); keeping active Neon at Low thinking.`);
+      return { success: true, alreadyActive: true, usedFallbackModel: 'Neon', seenOptions };
+    }
     return { success: false, modelNotFound: true, error: `ModelNotFound: "${targetModel}" option not found in Gemini picker (picker="${initialLabel}", options=${JSON.stringify(seenOptions)})` };
   }
 
@@ -407,6 +473,10 @@ function isGeminiResponseReady(responseEl, opts = {}) {
   const hasClosingResult = /<\/result>/i.test(trimmed);
   const hasOpeningResult = /<result\b/i.test(trimmed);
 
+  if (trimmed.length <= 24 && /[,:\-—]$/.test(trimmed) && !hasClosingResult) {
+    return false;
+  }
+
   // Reject incomplete short tokens (e.g. "NEED" len=4 emitted before streaming stabilizes)
   // while allowing settled plain short answers when no XML sentinel is expected.
   if (trimmed.length <= 16 && !hasClosingResult && !hasActionToolbar) {
@@ -417,6 +487,12 @@ function isGeminiResponseReady(responseEl, opts = {}) {
 
   // If XML result started, never complete until </result> arrives
   if (hasOpeningResult && !hasClosingResult) {
+    return false;
+  }
+
+  // If Markdown code fence started, never prematurely finalize mid-code-block unless footer toolbar confirms completion
+  const fenceMatches = trimmed.match(/```/g) || [];
+  if (fenceMatches.length % 2 === 1 && !hasActionToolbar) {
     return false;
   }
 
@@ -727,6 +803,9 @@ function classifyGeminiErrorText(text, opts = {}) {
   }
 
   if (singleText.length <= 240 && cleanedLines.length <= 3) {
+    if (singleText.length <= 24 && /^(?:sorry[,!.]*|error[,!.]*|oops[,!.]*)$/i.test(singleText)) {
+      return { isError: true, errorClass: 'transient', retryable: true, reason: 'provider_transient_error' };
+    }
     for (const pat of GEMINI_TRANSIENT_ERROR_PATTERNS) {
       if (pat.test(singleText)) {
         return { isError: true, errorClass: 'transient', retryable: true, reason: 'provider_transient_error' };
@@ -791,12 +870,12 @@ async function waitForGeminiResponse(initialCount, timeoutMs = 240000, expectedS
           stableCount++;
         }
 
-        const hasToolbar = !!latest.querySelector(GEMINI_SELECTORS.actionToolbar);
+        const hasToolbar = hasCompleteGeminiActionToolbar(latest);
         // On Gemini, the Send button disappears while Stop is active; absent sendBtn does NOT mean idle.
         const isIdleSendPresent = !!(sendBtn && !sendBtn.disabled && sendBtn.getAttribute('aria-disabled') !== 'true');
         const quietMs = Date.now() - lastTextChangeAt;
-        const requiredQuietMs = hasToolbar ? 1500 : (isIdleSendPresent ? 2500 : 4500);
-        const minTicks = hasToolbar ? 3 : 10;
+        const requiredQuietMs = hasToolbar ? 2200 : (isIdleSendPresent ? 2800 : 4800);
+        const minTicks = hasToolbar ? 4 : 10;
 
         if (
           hasStarted &&
@@ -812,7 +891,14 @@ async function waitForGeminiResponse(initialCount, timeoutMs = 240000, expectedS
           })
         ) {
           const isErrDom = Boolean(latest.matches && latest.matches('[data-test-id*="error" i], .error, .error-message'));
-          const errClass = classifyGeminiErrorText(currentText, { expectedSentinel, isErrorDomNode: isErrDom });
+          let errClass = classifyGeminiErrorText(currentText, { expectedSentinel, isErrorDomNode: isErrDom });
+          if (!errClass.isError && currentText.length <= 80) {
+            const rawContainer = String(latest.innerText || '').trim();
+            if (rawContainer && rawContainer.length <= 260) {
+              const containerErr = classifyGeminiErrorText(rawContainer, { expectedSentinel, isErrorDomNode: isErrDom });
+              if (containerErr.isError) errClass = containerErr;
+            }
+          }
           if (errClass.isError) {
             remoteTrace(`Fail-closed Gemini transient error detected (${errClass.reason}): ${currentText.slice(0, 120)}`);
             return {
@@ -1181,16 +1267,30 @@ async function executeGeminiConsultation(consultation) {
   activeGeminiExecutionState.lastProgressAt = Date.now();
   try {
     remoteTrace(`Starting execution: ${consultation.id}`);
+    const gate = classifyGeminiPageGate();
+    if (gate.gated) {
+      remoteTrace(`Pre-flight gate halted execution: ${gate.error}`);
+      return {
+        success: false,
+        error: gate.error,
+        errorClass: gate.errorClass,
+        deadThread: true,
+        chatUrl: window.location.href
+      };
+    }
     await startFreshGeminiChatIfNeeded(consultation);
 
     const targetModel = consultation.modelPreference || 'Neon';
-    const modelCheck = await selectGeminiModel(targetModel);
+    const isContinue = !!(consultation.continueChat || (consultation.contextSnapshot && consultation.contextSnapshot.continueChat));
+    const modelCheck = await selectGeminiModel(targetModel, { allowModelFallback: targetModel !== 'Neon' });
     remoteTrace(`Model check result: ${JSON.stringify(modelCheck)}`);
     if (!modelCheck.success) {
       return modelCheck; // Propagate strict ModelNotFound loudly
     }
 
-    const targetLevel = consultation.thinkingLevel || consultation.reasoningEffort || 'medium';
+    const targetLevel = modelCheck.usedFallbackModel === 'Neon' && targetModel === 'Fast'
+      ? 'low'
+      : (consultation.thinkingLevel || consultation.reasoningEffort || 'medium');
     await selectNeonThinkingLevel(targetLevel, findGeminiModelPicker());
 
     let editor = null;
@@ -1241,7 +1341,15 @@ async function executeGeminiConsultation(consultation) {
     if (result && result.success) {
       result.chatUrl = result.chatUrl || window.location.href;
       const pickerBtn = typeof findGeminiModelPicker === 'function' ? findGeminiModelPicker() : null;
-      result.observedModel = modelCheck.selected || (pickerBtn && (pickerBtn.innerText || pickerBtn.getAttribute('aria-label') || '').trim()) || targetModel;
+      result.observedModel = modelCheck.selected || modelCheck.usedFallbackModel || (pickerBtn && (pickerBtn.innerText || pickerBtn.getAttribute('aria-label') || '').trim()) || targetModel;
+    } else if (result && result.transientError && !isContinue) {
+      // Wait briefly for Gemini sidebar/URL persistence and delete Turn-1 error chat immediately
+      await sleep(600);
+      const errId = parseGeminiChatId(result.chatUrl || window.location.href);
+      if (errId) {
+        result.cleanedDeadChat = await attemptDeleteCurrentGeminiChat(errId);
+        remoteTrace(`Turn-1 failed Gemini chat cleanup (${errId}): ${result.cleanedDeadChat}`);
+      }
     }
 
     return result;
@@ -1268,8 +1376,19 @@ async function attemptDeleteCurrentGeminiChat(explicitChatId = null) {
       try { if (typeof pointerClick === 'function') pointerClick(el); } catch {}
     };
 
-    const links = Array.from(document.querySelectorAll('a[href*="/app/"]'));
-    const matchLink = links.find(a => String(a.getAttribute?.('href') || a.href || '').includes(targetId));
+    let links = Array.from(document.querySelectorAll('a[href*="/app/"]'));
+    let matchLink = links.find(a => String(a.getAttribute?.('href') || a.href || '').includes(targetId));
+    if (!matchLink) {
+      const menuToggle = Array.from(document.querySelectorAll(
+        'button[aria-label*="Main menu" i], button[data-test-id*="side-nav-menu" i], button[aria-label*="Expand menu" i]'
+      )).find(el => (typeof isElementVisible === 'function' ? isElementVisible(el) : true));
+      if (menuToggle) {
+        clickNode(menuToggle);
+        await sleep(350);
+        links = Array.from(document.querySelectorAll('a[href*="/app/"]'));
+        matchLink = links.find(a => String(a.getAttribute?.('href') || a.href || '').includes(targetId));
+      }
+    }
     let dotsBtn = null;
     if (matchLink) {
       const row = matchLink.closest?.('li, [role="listitem"], div') || matchLink.parentElement;
