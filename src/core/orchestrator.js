@@ -1,0 +1,962 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import http from 'node:http';
+import crypto from 'node:crypto';
+import { exec } from 'node:child_process';
+import { promisify } from 'node:util';
+import { ensureDaemon, resolveCliProvider } from '../cli/supervisor.js';
+import { compileContext, formatContext, estimateTokens } from './context-compiler.js';
+import { compileMasterEnvelope, compilePeerPrompt, compileRepairPrompt, injectInteractiveBridgeHint, lintPeerPrompt } from './prompt-compiler.js';
+import { parseModelResult, validateAndApplyEdits, commitEditsToDisk } from './edit-validator.js';
+import { packFullRepoForBudget } from './repo-explorer.js';
+import { routeNeonEffort, selectEscalationStep } from './effort-router.js';
+import { selectQuotaAwarePlan } from './quota-router.js';
+import { initDatabase } from '../storage/db.js';
+import { recordFailureEpisode, retrieveRelevantEpisodes } from '../storage/fts.js';
+
+function sanitizeEpisodeText(raw) {
+  return String(raw || '')
+    .replace(/[\r\n]+/g, ' ')
+    .replace(/<\/?[a-zA-Z_][^>]*>/g, ' ')
+    .replace(/(^|\s)#+\s+/g, '$1')
+    .replace(/\b(MUST|NEVER|CRITICAL|ALWAYS|DO NOT EVER)\b/g, m => m.toLowerCase())
+    .replace(/\b(let'?s\s+think\s+step[- ]by[- ]step|think\s+step[- ]by[- ]step|show\s+your\s+work\s+step[- ]by[- ]step)\b/gi, 'review carefully')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function appendEpisodicLessons(prompt, episodes) {
+  if (!Array.isArray(episodes) || episodes.length === 0) return prompt;
+  const lines = episodes.slice(0, 3).map(ep => {
+    const scope = Array.isArray(ep.files) && ep.files.length > 0
+      ? sanitizeEpisodeText(ep.files.join(', ')).slice(0, 80)
+      : 'general';
+    const advice = sanitizeEpisodeText(ep.avoidPattern || ep.rootCause || ep.errorSignature || '').slice(0, 180);
+    return advice ? `- [${scope}] ${advice}` : '';
+  }).filter(Boolean);
+  if (lines.length === 0) return prompt;
+
+  const isXml = /<(?:context|files|task|consultation|evidence)\b/i.test(prompt);
+  if (isXml) {
+    const block = `<past_failure_lessons>\n${lines.join('\n')}\n</past_failure_lessons>`;
+    const closingIdx = prompt.lastIndexOf('</consultation>');
+    if (closingIdx !== -1) {
+      return `${prompt.slice(0, closingIdx).trimEnd()}\n\n${block}\n\n</consultation>`;
+    }
+    return `${prompt}\n\n${block}`;
+  }
+
+  const isMarkdown = /^#{1,3}\s+\S/m.test(prompt);
+  const block = isMarkdown
+    ? `## Past Failure Lessons\n${lines.join('\n')}`
+    : `Past Failure Lessons:\n${lines.join('\n')}`;
+  return `${prompt}\n\n${block}`;
+}
+
+function safeRecordFailure({ shouldRecord, repoRoot, touchedFiles, stepError, reason }) {
+  if (!shouldRecord) return;
+  try {
+    const firstLine = String(stepError || '').split('\n')[0].trim().slice(0, 200);
+    if (!firstLine) return;
+    recordFailureEpisode({
+      workspace: repoRoot,
+      files: [...touchedFiles],
+      errorSignature: firstLine,
+      rootCause: String(reason || firstLine).slice(0, 240),
+      avoidPattern: `Avoid repeating ${firstLine.slice(0, 140)}`
+    });
+  } catch {}
+}
+
+const execAsync = promisify(exec);
+
+function hashFailure(gateResult) {
+  const raw = `${gateResult.exitCode ?? 1}\n${String(gateResult.stderr || '').trim()}\n${String(gateResult.stdout || '').trim().slice(0, 1500)}`;
+  return crypto.createHash('sha256').update(raw).digest('hex');
+}
+
+async function runShellVerify(command, cwd, timeoutMs = 60000) {
+  const start = Date.now();
+  try {
+    const { stdout, stderr } = await execAsync(command, { cwd, timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024 });
+    return { exitCode: 0, stdout: stdout || '', stderr: stderr || '', durationMs: Date.now() - start };
+  } catch (err) {
+    return {
+      exitCode: typeof err.code === 'number' ? err.code : 1,
+      stdout: err.stdout || '',
+      stderr: err.stderr || err.message || 'Verification failed',
+      durationMs: Date.now() - start
+    };
+  }
+}
+
+export async function askDaemonHttp(payload, { daemonPort = Number(process.env.AI_BRAIN_PORT || 4100), timeoutMs = 240000 } = {}) {
+  return new Promise((resolve, reject) => {
+    const postData = JSON.stringify(payload);
+    const req = http.request(`http://127.0.0.1:${daemonPort}/api/ask`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Content-Length': Buffer.byteLength(postData)
+      },
+      timeout: timeoutMs
+    }, (res) => {
+      let body = '';
+      res.on('data', chunk => { body += chunk; });
+      res.on('end', () => {
+        try {
+          const data = JSON.parse(body || '{}');
+          if (res.statusCode === 200 && data.success) resolve(data);
+          else reject(new Error(data.error || `HTTP ${res.statusCode}`));
+        } catch (err) {
+          reject(err);
+        }
+      });
+    });
+    req.on('error', reject);
+    req.on('timeout', () => {
+      req.destroy(new Error('Daemon /api/ask request timed out'));
+    });
+    req.write(postData);
+    req.end();
+  });
+}
+
+function buildEditedFileSnippets(repoRoot, filePaths = [], maxBytes = 8192) {
+  const parts = [];
+  let used = 0;
+  for (const rel of filePaths) {
+    try {
+      const abs = path.resolve(repoRoot, rel);
+      if (!fs.existsSync(abs)) continue;
+      const content = fs.readFileSync(abs, 'utf-8');
+      const chunk = `--- ${rel} ---\n${content.slice(0, 3500)}`;
+      if (used + chunk.length > maxBytes && parts.length > 0) break;
+      parts.push(chunk);
+      used += chunk.length;
+    } catch {}
+  }
+  return parts.join('\n\n');
+}
+
+const SKIP_COPY_DIRS = new Set(['.git', 'node_modules', '.agent-state', 'logs', '.worktrees']);
+
+function copyRepoSnapshot(srcDir, dstDir, state = { files: 0, bytes: 0 }) {
+  if (!fs.existsSync(srcDir)) return;
+  for (const entry of fs.readdirSync(srcDir, { withFileTypes: true })) {
+    if (state.files >= 250 || state.bytes >= 4 * 1024 * 1024) break;
+    if (entry.isDirectory()) {
+      if (SKIP_COPY_DIRS.has(entry.name)) continue;
+      const nextDst = path.join(dstDir, entry.name);
+      fs.mkdirSync(nextDst, { recursive: true });
+      copyRepoSnapshot(path.join(srcDir, entry.name), nextDst, state);
+    } else if (entry.isFile()) {
+      if (/\.db(?:-wal|-shm)?$/i.test(entry.name)) continue;
+      const srcPath = path.join(srcDir, entry.name);
+      const size = fs.statSync(srcPath).size;
+      if (size > 512 * 1024 || state.bytes + size > 4 * 1024 * 1024) continue;
+      fs.mkdirSync(dstDir, { recursive: true });
+      fs.copyFileSync(srcPath, path.join(dstDir, entry.name));
+      state.files++;
+      state.bytes += size;
+    }
+  }
+}
+
+function isLaneHealthy(provider, quotaStates) {
+  if (!quotaStates || !quotaStates[provider]) return true;
+  const lane = quotaStates[provider];
+  const zone = String(lane.quota?.zone || lane.zone || '').toUpperCase();
+  const state = String(lane.state || '').toUpperCase();
+  return zone !== 'EXHAUSTED' && state !== 'EXHAUSTED';
+}
+
+function computeEditChurn(parsed, validation) {
+  const modifiedCount = validation?.modifiedFiles?.size || 0;
+  const createdCount = parsed?.creates?.length || 0;
+  let charDelta = 0;
+  for (const e of parsed?.edits || []) {
+    charDelta += String(e.old || '').length + String(e.new || '').length;
+  }
+  for (const c of parsed?.creates || []) {
+    charDelta += String(c.content || '').length;
+  }
+  return (modifiedCount + createdCount) * 100000 + charDelta;
+}
+
+/**
+ * Explores up to 2 distinct repair/implementation hypotheses concurrently in isolated temp workspace copies,
+ * verifies each candidate, commits only the smallest-diff passing winner to `repoRoot`, and cleans all temp dirs.
+ */
+export async function runParallelHypotheses(options = {}) {
+  const {
+    question,
+    goal = '',
+    files = [],
+    hypotheses = null,
+    verifyCommand = '',
+    apply = true,
+    noAutoStart = false,
+    repoRoot = process.cwd(),
+    daemonPort = Number(process.env.AI_BRAIN_PORT || 4100),
+    ensureDaemonFn = ensureDaemon,
+    askFn = null,
+    dispatchFn = null,
+    gateRunnerFn = null,
+    maxHypotheses = 2
+  } = options;
+
+  const effectiveGoal = (goal || question || '').trim();
+  if (!effectiveGoal) throw new Error('question or goal is required for runParallelHypotheses');
+
+  const activeQuotaStates = options.quotaStates || options.quotaLanes || (!askFn && !dispatchFn ? await fetchLiveQuotaStates(daemonPort) : null);
+  const healthyProviders = ['claude', 'gemini'].filter(p => isLaneHealthy(p, activeQuotaStates));
+  if (healthyProviders.length === 0) {
+    return {
+      ok: false,
+      verified: false,
+      status: 'HYPOTHESES_FAILED',
+      hypothesisSearchUsed: true,
+      hypothesesTested: 0,
+      error: 'All provider quota lanes are EXHAUSTED',
+      candidates: []
+    };
+  }
+
+  await ensureDaemonFn({ port: daemonPort, timeoutMs: 8000, autoSpawn: !noAutoStart });
+  const dispatch = dispatchFn || askFn || ((payload) => askDaemonHttp(payload, { daemonPort }));
+
+  const cap = Math.max(1, Math.min(2, Number(maxHypotheses) || 2));
+  const specs = Array.isArray(hypotheses) && hypotheses.length > 0
+    ? hypotheses.slice(0, cap).map((h, idx) => ({
+        index: idx,
+        label: typeof h === 'string' ? `Hypothesis ${idx + 1}` : (h.label || `Hypothesis ${idx + 1}`),
+        instruction: typeof h === 'string' ? h : (h.prompt || effectiveGoal),
+        provider: (typeof h === 'object' && h.provider && isLaneHealthy(h.provider, activeQuotaStates))
+          ? h.provider
+          : healthyProviders[idx % healthyProviders.length]
+      }))
+    : healthyProviders.slice(0, cap).length >= 2
+      ? [
+          {
+            index: 0,
+            label: 'Minimal Surgical Patch',
+            instruction: `${effectiveGoal}\n\nHypothesis A: Return a minimal surgical <edit>/<create> fix modifying as few lines as possible.`,
+            provider: healthyProviders[0]
+          },
+          {
+            index: 1,
+            label: 'Alternative Root-Cause Fix',
+            instruction: `${effectiveGoal}\n\nHypothesis B: Solve the root cause using an alternative clean implementation returning complete <edit>/<create> XML.`,
+            provider: healthyProviders[1]
+          }
+        ]
+      : Array.from({ length: cap }, (_, idx) => ({
+          index: idx,
+          label: idx === 0 ? 'Minimal Surgical Patch' : 'Alternative Root-Cause Fix',
+          instruction: idx === 0
+            ? `${effectiveGoal}\n\nHypothesis A: Return a minimal surgical <edit>/<create> fix modifying as few lines as possible.`
+            : `${effectiveGoal}\n\nHypothesis B: Solve the root cause using an alternative clean implementation returning complete <edit>/<create> XML.`,
+          provider: healthyProviders[0]
+        }));
+
+  const settled = await Promise.allSettled(specs.map(async (spec) => {
+    const isoDir = fs.mkdtempSync(path.join(os.tmpdir(), `bk-hypo-${spec.index}-`));
+    try {
+      copyRepoSnapshot(repoRoot, isoDir);
+      const outcome = await dispatch({
+        question: spec.instruction,
+        provider: spec.provider,
+        mode: 'edit',
+        forceNewChat: true,
+        noBridge: true,
+        includeTree: false,
+        repoRoot,
+        filesTouched: files.length || 1,
+        modelPreference: spec.provider === 'gemini' ? 'Neon' : undefined
+      });
+      if (!outcome || !outcome.success) {
+        return { ok: false, provider: spec.provider, label: spec.label, error: outcome?.error || 'Dispatch failed' };
+      }
+
+      const parsed = parseModelResult(outcome.responseText || '');
+      if (parsed.edits.length === 0 && parsed.creates.length === 0) {
+        return { ok: false, provider: spec.provider, label: spec.label, error: 'No edits returned' };
+      }
+      const validation = validateAndApplyEdits(parsed.edits, (rel) => fs.readFileSync(path.resolve(isoDir, rel), 'utf-8'));
+      if (!validation.valid) {
+        return { ok: false, provider: spec.provider, label: spec.label, error: validation.error };
+      }
+      commitEditsToDisk(validation.modifiedFiles, parsed.creates, isoDir);
+
+      let gate = { exitCode: 0, stdout: 'APPLIED', stderr: '' };
+      if (gateRunnerFn) {
+        gate = await gateRunnerFn({ repoRoot: isoDir, attempt: spec.index, modified: [...validation.modifiedFiles.keys()] });
+      } else if (verifyCommand) {
+        gate = await runShellVerify(verifyCommand, isoDir);
+      }
+
+      return {
+        ok: gate.exitCode === 0,
+        verified: gate.exitCode === 0,
+        provider: spec.provider,
+        label: spec.label,
+        churnScore: computeEditChurn(parsed, validation),
+        validation,
+        creates: parsed.creates,
+        modifiedFiles: [...validation.modifiedFiles.keys()],
+        createdFiles: parsed.creates.map(c => c.path),
+        verifyOutput: gate.stdout || (gate.exitCode === 0 ? 'PASS' : ''),
+        error: gate.exitCode !== 0 ? (gate.stderr || gate.stdout || `Exit ${gate.exitCode}`) : null,
+        consultationId: outcome.consultationId,
+        chatUrl: outcome.chatUrl || null,
+        responseText: outcome.responseText || ''
+      };
+    } finally {
+      try { fs.rmSync(isoDir, { recursive: true, force: true }); } catch {}
+    }
+  }));
+
+  const candidates = settled.map((s, idx) => s.status === 'fulfilled'
+    ? s.value
+    : { ok: false, label: specs[idx]?.label, provider: specs[idx]?.provider, error: s.reason?.message || String(s.reason) });
+
+  const winners = candidates
+    .filter(c => c && c.ok)
+    .sort((a, b) => (a.churnScore ?? Number.MAX_SAFE_INTEGER) - (b.churnScore ?? Number.MAX_SAFE_INTEGER));
+
+  const winner = winners[0] || null;
+  if (!winner) {
+    return {
+      ok: false,
+      verified: false,
+      status: 'HYPOTHESES_FAILED',
+      hypothesisSearchUsed: true,
+      hypothesesTested: specs.length,
+      error: candidates.map(c => c.error).filter(Boolean).join(' | ') || 'No hypothesis passed verification',
+      candidates: candidates.map(({ provider, label, ok, error }) => ({ provider, label, ok, error }))
+    };
+  }
+
+  if (apply) {
+    commitEditsToDisk(winner.validation.modifiedFiles, winner.creates, repoRoot);
+  }
+
+  return {
+    ok: true,
+    verified: true,
+    status: 'DONE',
+    provider: winner.provider,
+    hypothesisSearchUsed: true,
+    winningHypothesis: winner.label,
+    hypothesesTested: specs.length,
+    filesModified: winner.modifiedFiles,
+    createdFiles: winner.createdFiles,
+    verifyOutput: winner.verifyOutput,
+    consultationId: winner.consultationId,
+    chatUrl: winner.chatUrl || null,
+    responseText: winner.responseText
+  };
+}
+
+/**
+ * Queries Claude Sonnet 5.5 and Gemini Neon concurrently and compares answers.
+ */
+export async function consultDual(options = {}) {
+  const {
+    question,
+    goal = '',
+    deliverable = '',
+    constraints = [],
+    rawUserPrompt = '',
+    allowVerbatim = false,
+    mode = 'analysis',
+    files = [],
+    fullRepo = false,
+    forceNewChat = false,
+    sessionKey = null,
+    persist = false,
+    ephemeral,
+    maxAutoHops = 5,
+    noBridge = false,
+    noAutoStart = false,
+    repoRoot = process.cwd(),
+    daemonPort = Number(process.env.AI_BRAIN_PORT || 4100),
+    ensureDaemonFn = ensureDaemon,
+    askFn = null
+  } = options;
+
+  const g = String(goal || '').trim();
+  const q = String(question || '').trim();
+  const targetGoal = (g && q && g !== q) ? `Goal: ${g}\n\n${q}` : (q || g);
+  if (!targetGoal) throw new Error('question or goal is required for consultDual');
+  if (rawUserPrompt) {
+    const lint = lintPeerPrompt(targetGoal, { provider: 'claude', rawUserUtterance: rawUserPrompt, allowVerbatim });
+    if (!lint.ok) {
+      const err = new Error(`Blocked raw verbatim prompt in consultDual: ${lint.issues.map(i => i.message).join(' | ')}`);
+      err.code = 'PROMPT_LINT_FAILED';
+      err.issues = lint.issues;
+      throw err;
+    }
+  }
+  await ensureDaemonFn({ port: daemonPort, timeoutMs: 8000, autoSpawn: !noAutoStart });
+  const dispatch = askFn || ((payload) => askDaemonHttp(payload, { daemonPort }));
+  const shouldApply = options.apply !== false;
+  const activeQuotaStates = options.quotaStates || options.quotaLanes || (!askFn ? await fetchLiveQuotaStates(daemonPort) : null);
+
+  if (options.parallelHypotheses === true && mode === 'edit' && shouldApply) {
+    return await runParallelHypotheses({
+      ...options,
+      question: targetGoal,
+      quotaStates: activeQuotaStates,
+      dispatchFn: dispatch,
+      ensureDaemonFn: async () => ({ running: true })
+    });
+  }
+
+  const isDual = options.dual ?? options.dualMode ?? true;
+  const providers = (options.provider && !isDual)
+    ? [options.provider]
+    : (!isDual
+        ? [resolveCliProvider(options.provider || null, { question: targetGoal, fileCount: files.length, mode }).provider]
+        : (options.provider ? [options.provider] : ['claude', 'gemini']));
+  const settled = await Promise.allSettled(providers.map(async (prov) => {
+    const compiledFiles = fullRepo
+      ? packFullRepoForBudget(repoRoot, { maxBytes: prov === 'gemini' ? 140000 : 32000 }).files.map(f => ({ path: f.path, content: f.content || '' }))
+      : [];
+    let promptText = compilePeerPrompt({
+      id: `dual_${prov}_${Date.now().toString(36)}`,
+      provider: prov,
+      mode,
+      rawUserUtterance: rawUserPrompt,
+      goal: targetGoal,
+      context: fullRepo ? `Packed repository snapshot (${compiledFiles.length} prioritized files).` : '',
+      files: compiledFiles,
+      constraints,
+      deliverable,
+      allowVerbatim: allowVerbatim || !rawUserPrompt
+    });
+    if (!noBridge && compiledFiles.length === 0) {
+      promptText = injectInteractiveBridgeHint(promptText, { turnIndex: 1, noBridge });
+    }
+    const effectiveRole = options.role || (mode === 'review' ? 'verifier' : 'author');
+    return dispatch({
+      question: promptText,
+      provider: prov,
+      mode,
+      role: effectiveRole,
+      rawUserPrompt: rawUserPrompt || undefined,
+      allowVerbatim,
+      forceNewChat: Boolean(forceNewChat),
+      sessionKey: sessionKey || undefined,
+      workspaceRoot: repoRoot || undefined,
+      persist,
+      ephemeral: ephemeral !== undefined ? ephemeral : false,
+      maxAutoHops,
+      noBridge: true,
+      includeTree: Boolean(options.includeTree) && !fullRepo,
+      repoRoot,
+      filesTouched: files.length,
+      modelPreference: prov === 'gemini' ? 'Neon' : undefined
+    });
+  }));
+
+  const formatEntry = (r) => r && r.status === 'fulfilled'
+    ? {
+        ok: true,
+        status: r.value.status || 'DONE',
+        responseText: r.value.responseText || '',
+        consultationId: r.value.consultationId || null,
+        chatUrl: r.value.chatUrl || null,
+        needsClarification: !!r.value.needsClarification
+      }
+    : {
+        ok: false,
+        error: r ? (r.reason?.message || String(r.reason)) : 'skipped_not_selected'
+      };
+
+  const claude = providers.includes('claude') ? formatEntry(settled[providers.indexOf('claude')]) : { ok: false, error: 'skipped_not_selected' };
+  const gemini = providers.includes('gemini') ? formatEntry(settled[providers.indexOf('gemini')]) : { ok: false, error: 'skipped_not_selected' };
+  return { ok: claude.ok || gemini.ok, claude, gemini, providersQueried: providers };
+}
+
+async function fetchLiveQuotaStates(daemonPort) {
+  try {
+    const res = await fetch(`http://127.0.0.1:${daemonPort}/api/quota`, {
+      signal: AbortSignal.timeout(300)
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    return data?.lanes || null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Full end-to-end automated pipeline:
+ * Route -> Compile Context -> Consult -> Validate & Apply Edits -> Verify Gate -> Stagnation-Guarded Auto-Repair.
+ */
+export async function runTask(options = {}) {
+  const {
+    question,
+    goal = '',
+    deliverable = '',
+    constraints = [],
+    rawUserPrompt = '',
+    allowVerbatim = false,
+    provider: explicitProvider = null,
+    mode = 'analysis',
+    files = [],
+    fullRepo = false,
+    apply = mode === 'edit',
+    repair = false,
+    maxRepairs = 3,
+    verifyCommand = '',
+    forceNewChat = false,
+    resumeConsultationId = null,
+    sessionKey = null,
+    taskId = null,
+    persist = false,
+    ephemeral,
+    maxAutoHops = 5,
+    noBridge = false,
+    noAutoStart = false,
+    effort: explicitEffort = null,
+    repoRoot = process.cwd(),
+    daemonPort = Number(process.env.AI_BRAIN_PORT || 4100),
+    ensureDaemonFn = ensureDaemon,
+    askFn = null,
+    gateRunnerFn = null
+  } = options;
+
+  const effectiveGoal = (goal || question || '').trim();
+  if (!effectiveGoal) throw new Error('question or goal is required');
+
+  const routed = resolveCliProvider(explicitProvider === 'auto' ? null : explicitProvider, {
+    question: effectiveGoal,
+    fileCount: files.length,
+    estimatedTokens: estimateTokens(effectiveGoal),
+    mode
+  });
+  let currentProvider = routed.provider;
+
+  const activeQuotaStates = options.quotaStates || options.quotaLanes || (!askFn ? await fetchLiveQuotaStates(daemonPort) : null);
+  let quotaPlan = null;
+  if (!resumeConsultationId && !options.forceEffort && activeQuotaStates && (activeQuotaStates.claude?.quota || activeQuotaStates.gemini?.quota)) {
+    const baselineEffort = explicitEffort
+      ? String(explicitEffort).toLowerCase()
+      : (currentProvider === 'gemini'
+          ? routeNeonEffort({ text: effectiveGoal, filesTouched: files.length, estimatedTokens: estimateTokens(effectiveGoal), mode }).toLowerCase()
+          : (routed.advice?.effort || 'low'));
+    quotaPlan = selectQuotaAwarePlan({
+      provider: currentProvider,
+      idealEffort: baselineEffort,
+      estimatedTokens: estimateTokens(effectiveGoal),
+      isCriticalFloor: Boolean(routed.advice?.isCriticalFloor),
+      claudeQuota: activeQuotaStates.claude?.quota || null,
+      geminiQuota: activeQuotaStates.gemini?.quota || null,
+      allowProviderFailover: options.allowProviderFailover !== undefined
+        ? Boolean(options.allowProviderFailover)
+        : (!explicitProvider || explicitProvider === 'auto')
+    });
+    currentProvider = quotaPlan.provider;
+  }
+
+  if (!resumeConsultationId && rawUserPrompt) {
+    const lint = lintPeerPrompt(effectiveGoal, {
+      provider: currentProvider,
+      rawUserUtterance: rawUserPrompt,
+      allowVerbatim
+    });
+    if (!lint.ok) {
+      const err = new Error(`Blocked raw verbatim user prompt in runTask: ${lint.issues.map(i => i.message).join(' | ')}`);
+      err.code = 'PROMPT_LINT_FAILED';
+      err.issues = lint.issues;
+      throw err;
+    }
+  }
+
+  let compiledPrompt = effectiveGoal;
+  if (!resumeConsultationId && fullRepo) {
+    const repoBundle = packFullRepoForBudget(repoRoot, { maxBytes: currentProvider === 'gemini' ? 140000 : 32000 });
+    // Lost-in-the-middle & Gemini guidance: place heavy repository data FIRST before the task objective
+    compiledPrompt = injectInteractiveBridgeHint(
+      `<full_repository files="${repoBundle.files.length}">\n${repoBundle.bundle}\n</full_repository>\n\nTask: ${effectiveGoal}`,
+      { turnIndex: 1, noBridge }
+    );
+  } else if (!resumeConsultationId && (files.length > 0 || mode === 'edit' || mode === 'propose')) {
+    try { initDatabase(); } catch {}
+    const ctx = await compileContext({
+      question: effectiveGoal,
+      repositoryPath: repoRoot,
+      filePaths: files,
+      provider: currentProvider
+    });
+    compiledPrompt = compileMasterEnvelope({
+      id: `cli_${Date.now().toString(36)}`,
+      mode: (mode === 'edit' || mode === 'propose') ? mode : 'analysis',
+      context: formatContext(ctx) || `Provider: ${currentProvider.toUpperCase()}`,
+      files: ctx.codeFiles,
+      goal: effectiveGoal,
+      doneWhen: deliverable
+    });
+  } else if (!resumeConsultationId && (goal || deliverable || (Array.isArray(constraints) && constraints.length > 0))) {
+    compiledPrompt = compilePeerPrompt({
+      id: `cli_${Date.now().toString(36)}`,
+      provider: currentProvider,
+      mode,
+      rawUserUtterance: rawUserPrompt,
+      goal: effectiveGoal,
+      constraints,
+      deliverable,
+      allowVerbatim: allowVerbatim || !rawUserPrompt
+    });
+  }
+
+  if (!resumeConsultationId && options.useEpisodicMemory !== false) {
+    const episodes = retrieveRelevantEpisodes({
+      query: effectiveGoal,
+      files,
+      limit: 3
+    });
+    if (episodes.length > 0) {
+      compiledPrompt = appendEpisodicLessons(compiledPrompt, episodes);
+    }
+  }
+
+  const estimatedTokens = estimateTokens(compiledPrompt);
+  const resolvedEffort = (quotaPlan && !options.forceEffort)
+    ? quotaPlan.effort
+    : (explicitEffort
+        ? explicitEffort
+        : (currentProvider === 'gemini'
+            ? routeNeonEffort({ text: question, filesTouched: files.length, estimatedTokens, mode }).toLowerCase()
+            : (routed.advice?.effort || 'low')));
+  const resolvedModelPref = options.modelPreference || quotaPlan?.modelPreference || (currentProvider === 'gemini' ? 'Neon' : undefined);
+  const shouldForceNewChat = Boolean(forceNewChat || quotaPlan?.recommendNewChat);
+
+  await ensureDaemonFn({ port: daemonPort, timeoutMs: 8000, autoSpawn: !noAutoStart });
+  const dispatch = askFn || ((payload) => askDaemonHttp(payload, { daemonPort }));
+
+  if (options.parallelHypotheses === true && mode === 'edit' && apply) {
+    return await runParallelHypotheses({
+      ...options,
+      question: effectiveGoal,
+      quotaStates: activeQuotaStates,
+      dispatchFn: dispatch,
+      ensureDaemonFn: async () => ({ running: true })
+    });
+  }
+
+  let outcome;
+  if (options.parallel && !resumeConsultationId) {
+    // Parallel Fast-Path: Query both Claude and Gemini concurrently; first valid outcome wins
+    const parallelProviders = ['claude', 'gemini'];
+    const requests = parallelProviders.map(async (p) => {
+      const pEffort = explicitEffort || (p === 'gemini'
+        ? routeNeonEffort({ text: effectiveGoal, filesTouched: files.length, estimatedTokens, mode }).toLowerCase()
+        : (routed.advice?.effort || 'low'));
+      const res = await dispatch({
+        question: compiledPrompt,
+        provider: p,
+        mode,
+        rawUserPrompt: rawUserPrompt || undefined,
+        allowVerbatim,
+        forceNewChat: forceNewChat || (!sessionKey && !taskId),
+        sessionKey: sessionKey || undefined,
+        taskId: taskId || undefined,
+        persist,
+        ephemeral: ephemeral !== undefined ? ephemeral : undefined,
+        maxAutoHops,
+        noBridge,
+        includeTree: Boolean(options.includeTree) && !fullRepo,
+        repoRoot,
+        filesTouched: files.length,
+        estimatedTokens,
+        effort: pEffort,
+        modelPreference: p === 'gemini' ? 'Neon' : undefined
+      });
+      if (!res || !res.success) throw new Error(res?.error || 'Provider execution failed');
+      return res;
+    });
+
+    try {
+      outcome = await Promise.any(requests);
+      currentProvider = outcome.provider || currentProvider;
+    } catch {
+      // Fallback: If parallel race failed, run single standard dispatch
+      outcome = await dispatch({
+        question: compiledPrompt,
+        provider: currentProvider,
+        mode,
+        rawUserPrompt: rawUserPrompt || undefined,
+        allowVerbatim,
+        forceNewChat: shouldForceNewChat || (!sessionKey && !taskId),
+        sessionKey: sessionKey || undefined,
+        taskId: taskId || undefined,
+        persist,
+        ephemeral: ephemeral !== undefined ? ephemeral : undefined,
+        maxAutoHops,
+        noBridge,
+        includeTree: Boolean(options.includeTree) && !fullRepo,
+        repoRoot,
+        filesTouched: files.length,
+        estimatedTokens,
+        effort: resolvedEffort,
+        forceEffort: Boolean(options.forceEffort),
+        modelPreference: resolvedModelPref
+      });
+    }
+  } else {
+    outcome = await dispatch({
+      question: compiledPrompt,
+      provider: resumeConsultationId && (!explicitProvider || explicitProvider === 'auto') ? undefined : currentProvider,
+      mode,
+      rawUserPrompt: rawUserPrompt || undefined,
+      allowVerbatim,
+      forceNewChat: resumeConsultationId ? false : (shouldForceNewChat || (!sessionKey && !taskId)),
+      resumeConsultationId,
+      sessionKey: sessionKey || undefined,
+      taskId: taskId || undefined,
+      persist,
+      ephemeral: ephemeral !== undefined ? ephemeral : undefined,
+      maxAutoHops,
+      noBridge,
+      includeTree: Boolean(options.includeTree) && !fullRepo,
+      repoRoot,
+      filesTouched: files.length,
+      estimatedTokens,
+      effort: resolvedEffort,
+      forceEffort: Boolean(options.forceEffort),
+      modelPreference: resolvedModelPref
+    });
+  }
+
+  if (outcome.needsClarification) {
+    return {
+      ok: true,
+      verified: false,
+      status: outcome.status,
+      needsClarification: true,
+      proposal: outcome.proposal || '',
+      userQuestions: outcome.userQuestions || [],
+      consultationId: outcome.consultationId,
+      chatUrl: outcome.chatUrl || null,
+      provider: outcome.provider || currentProvider,
+      routed,
+      quotaPlan,
+      effort: resolvedEffort,
+      responseText: outcome.responseText || ''
+    };
+  }
+
+  if (mode !== 'edit' || !apply) {
+    return {
+      ok: true,
+      verified: false,
+      status: outcome.status || 'DONE',
+      needsClarification: false,
+      consultationId: outcome.consultationId,
+      chatUrl: outcome.chatUrl || null,
+      provider: outcome.provider || currentProvider,
+      routed,
+      quotaPlan,
+      effort: resolvedEffort,
+      responseText: outcome.responseText || ''
+    };
+  }
+
+  const safeMaxRepairs = Math.max(0, Math.min(3, Number(maxRepairs ?? 3)));
+  let repairsUsed = 0;
+  let prevErrorHash = null;
+  let escalatedTo = null;
+  const triedProviders = new Set([currentProvider]);
+  const touchedFiles = new Set(files);
+  let lastModified = [];
+  let lastCreated = [];
+
+  while (true) {
+    const answerText = outcome.responseText || '';
+    const parsed = parseModelResult(answerText);
+    let stepError = null;
+    let errorHash = null;
+
+    if (parsed.edits.length === 0 && parsed.creates.length === 0) {
+      stepError = 'No <edit> or <create> blocks returned in output.';
+    } else {
+      const validation = validateAndApplyEdits(parsed.edits, (rel) => fs.readFileSync(path.resolve(repoRoot, rel), 'utf-8'));
+      if (!validation.valid) {
+        stepError = `Edit validation rejected: ${validation.error}`;
+      } else {
+        commitEditsToDisk(validation.modifiedFiles, parsed.creates, repoRoot);
+        lastModified = [...validation.modifiedFiles.keys()];
+        lastCreated = parsed.creates.map(c => c.path);
+        for (const p of [...lastModified, ...lastCreated]) touchedFiles.add(p);
+
+        if (!verifyCommand) {
+          return {
+            ok: true,
+            verified: true,
+            status: outcome.status || 'DONE',
+            provider: currentProvider,
+            repaired: repairsUsed > 0,
+            repairsUsed,
+            escalatedTo,
+            filesModified: lastModified,
+            createdFiles: lastCreated,
+            consultationId: outcome.consultationId,
+            chatUrl: outcome.chatUrl || null,
+            routed,
+            quotaPlan,
+            effort: resolvedEffort,
+            responseText: answerText
+          };
+        }
+
+        const gate = gateRunnerFn
+          ? await gateRunnerFn({ repoRoot, attempt: repairsUsed, modified: lastModified })
+          : await runShellVerify(verifyCommand, repoRoot);
+
+        if (gate.exitCode === 0) {
+          return {
+            ok: true,
+            verified: true,
+            status: 'DONE',
+            provider: currentProvider,
+            repaired: repairsUsed > 0,
+            repairsUsed,
+            escalatedTo,
+            filesModified: lastModified,
+            createdFiles: lastCreated,
+            verifyOutput: gate.stdout || 'PASS',
+            consultationId: outcome.consultationId,
+            chatUrl: outcome.chatUrl || null,
+            routed,
+            quotaPlan,
+            effort: resolvedEffort,
+            responseText: answerText
+          };
+        }
+
+        errorHash = hashFailure(gate);
+        stepError = `Verification command "${verifyCommand}" exited ${gate.exitCode}:\n${gate.stderr || gate.stdout || '(no output)'}`;
+      }
+    }
+
+    if (!repair || repairsUsed >= safeMaxRepairs) {
+      safeRecordFailure({
+        shouldRecord: Boolean(options.recordEpisodes ?? !askFn),
+        repoRoot,
+        touchedFiles,
+        stepError,
+        reason: 'VERIFY_FAILED'
+      });
+      return {
+        ok: false,
+        verified: false,
+        status: 'VERIFY_FAILED',
+        provider: currentProvider,
+        repaired: repairsUsed > 0,
+        repairsUsed,
+        escalatedTo,
+        filesModified: lastModified,
+        createdFiles: lastCreated,
+        error: stepError,
+        consultationId: outcome.consultationId,
+        chatUrl: outcome.chatUrl || null,
+        quotaPlan,
+        responseText: answerText
+      };
+    }
+
+    const effectiveHash = errorHash || crypto.createHash('sha256').update(stepError).digest('hex');
+    const stagnated = prevErrorHash !== null && prevErrorHash === effectiveHash;
+    const escalation = selectEscalationStep({
+      currentTier: currentProvider,
+      failureHash: effectiveHash,
+      prevFailureHash: prevErrorHash,
+      quotaLanes: activeQuotaStates,
+      allowPeerFallback: true
+    });
+    prevErrorHash = effectiveHash;
+
+    let sameThread = true;
+    if (stagnated) {
+      if (escalation.escalate && !triedProviders.has(escalation.nextTier)) {
+        currentProvider = escalation.nextTier;
+        escalatedTo = escalation.nextTier;
+        triedProviders.add(currentProvider);
+        sameThread = false;
+      } else {
+        if (options.hypothesisSearchOnStagnation !== false && !options._inHypothesisFallback && apply) {
+          const hypo = await runParallelHypotheses({
+            question: effectiveGoal,
+            files: [...touchedFiles],
+            verifyCommand,
+            apply,
+            noAutoStart: true,
+            repoRoot,
+            daemonPort,
+            quotaStates: activeQuotaStates,
+            dispatchFn: dispatch,
+            ensureDaemonFn: async () => ({ running: true }),
+            gateRunnerFn
+          });
+          if (hypo.ok) {
+            return {
+              ...hypo,
+              repaired: true,
+              repairsUsed,
+              escalatedTo: hypo.provider,
+              routed,
+              quotaPlan
+            };
+          }
+        }
+        safeRecordFailure({
+          shouldRecord: Boolean(options.recordEpisodes ?? !askFn),
+          repoRoot,
+          touchedFiles,
+          stepError,
+          reason: escalation.reason || 'REPAIR_STAGNATED'
+        });
+        return {
+          ok: false,
+          verified: false,
+          status: 'REPAIR_STAGNATED',
+          provider: currentProvider,
+          repairsUsed,
+          escalatedTo,
+          error: stepError,
+          consultationId: outcome.consultationId,
+          chatUrl: outcome.chatUrl || null,
+          quotaPlan,
+          responseText: answerText
+        };
+      }
+    }
+
+    const snippets = buildEditedFileSnippets(repoRoot, [...touchedFiles]);
+    const repairText = compileRepairPrompt({ error: stepError, fileStateSnippet: snippets });
+    const escalatedPrompt = sameThread
+      ? repairText
+      : `Task: ${effectiveGoal}\n\nPrevious attempt on alternate provider stagnated with the following error. Return complete <edit>/<create> XML fixes.\n\n${repairText}`;
+
+    repairsUsed++;
+    outcome = await dispatch({
+      question: escalatedPrompt,
+      provider: currentProvider,
+      mode: 'edit',
+      forceNewChat: !sameThread,
+      resumeConsultationId: sameThread ? outcome.consultationId : null,
+      maxAutoHops,
+      noBridge: true,
+      includeTree: false,
+      repoRoot,
+      filesTouched: touchedFiles.size,
+      modelPreference: currentProvider === 'gemini' ? 'Neon' : undefined
+    });
+  }
+}

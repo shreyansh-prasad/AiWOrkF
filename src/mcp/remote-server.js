@@ -1,0 +1,1479 @@
+// Remote Streamable HTTP MCP Server for Claude Web Free
+import { createServer } from 'node:http';
+import crypto from 'node:crypto';
+import { createAuthMiddleware, RateLimiter, extractToken, hashToken } from './auth.js';
+import { getRemoteToolsList, executeRemoteTool } from './rbac-filter.js';
+import { initDatabase, getDatabase } from '../storage/db.js';
+import { createConsultation, listPendingConsultations, claimConsultation, submitConsultationResponse, releaseConsultation, failConsultation, onConsultationCreated, onConsultationCompleted, setProviderLaneState, setProviderQuota, getProviderLaneStates } from '../core/state-machines.js';
+import { routeEffort, routeNeonEffort } from '../core/effort-router.js';
+import { selectQuotaAwarePlan, normalizeClaudeQuota, normalizeGeminiQuota } from '../core/quota-router.js';
+import { resolveCliProvider } from '../cli/supervisor.js';
+import { extractClarificationRequest, resolveCodeQuestions } from '../core/clarification.js';
+import { formatRepoTree } from '../core/repo-explorer.js';
+import { compileClarificationReply, injectInteractiveBridgeHint, lintPeerPrompt } from '../core/prompt-compiler.js';
+import { getActiveThread, getRecentActiveThread, recordThreadTurn, retireThread, decideChatLifecycle } from '../storage/threads.js';
+import { classifyProviderErrorText, computeRequestSignature, FailureCircuitBreaker } from '../core/circuit-breaker.js';
+import { discoverProjects, createInboundHandoff, listInboundHandoffs, DEFAULT_PROJECTS_ROOT } from '../core/reverse-handoff.js';
+import { WebSocketHub } from './ws-hub.js';
+
+let extensionNeedsReload = false;
+
+// Query deduplication cache to prevent re-prompting same questions (5-min TTL)
+export const recentQueryCache = new Map();
+export const RECENT_QUERY_TTL_MS = 5 * 60 * 1000;
+
+export function clearRecentQueryCache() {
+  recentQueryCache.clear();
+}
+
+export function computeQueryHash(question, provider, mode) {
+  const normQ = String(question || '').trim().replace(/\s+/g, ' ');
+  const normP = String(provider || 'claude').toLowerCase();
+  const normM = String(mode || 'analysis').toLowerCase();
+  return crypto.createHash('sha256').update(`${normQ}::${normP}::${normM}`).digest('hex');
+}
+
+/**
+ * Remote MCP Server with HTTP/SSE transport
+ * Implements Streamable HTTP MCP protocol compatible with Claude Web Free Connectors
+ */
+export class RemoteMCPServer {
+  static activeServer = null;
+
+  constructor(config = {}) {
+    this.port = config.port || 4100;
+    this.host = config.host || '127.0.0.1';
+    this.tokenHash = config.tokenHash;
+    this.projectsRoot = config.projectsRoot || DEFAULT_PROJECTS_ROOT;
+    this.server = null;
+    this.rateLimiter = new RateLimiter(60, 60000); // 60 requests per minute
+    this.wsHub = new WebSocketHub();
+    this.unsubscribeConsultation = null;
+    // In-flight dedup: prevents duplicate consultations for concurrent identical requests
+    this.inFlightRequests = new Map();
+    // Three-layer circuit breaker + per-session serialization mutex
+    this.circuitBreaker = config.circuitBreaker || new FailureCircuitBreaker(config.breakerOptions || {});
+    this.sessionLocks = new Map();
+  }
+
+  async acquireSessionLock(lockKey, timeoutMs = 120000) {
+    if (!lockKey) return () => {};
+    const prev = this.sessionLocks.get(lockKey) || Promise.resolve();
+    let releaseCurrent;
+    const current = new Promise((res) => { releaseCurrent = res; });
+    const chained = prev.then(() => current, () => current);
+    this.sessionLocks.set(lockKey, chained);
+    if (timeoutMs > 0) {
+      let timer;
+      await Promise.race([
+        prev.catch(() => {}),
+        new Promise((r) => { timer = setTimeout(r, timeoutMs); })
+      ]);
+      clearTimeout(timer);
+    } else {
+      await prev.catch(() => {});
+    }
+    return () => {
+      releaseCurrent();
+      if (this.sessionLocks.get(lockKey) === chained) {
+        this.sessionLocks.delete(lockKey);
+      }
+    };
+  }
+
+  /**
+   * Simple middleware runner
+   */
+  runMiddleware(middlewares, req, res, finalHandler) {
+    let index = 0;
+
+    const next = () => {
+      if (index >= middlewares.length) {
+        finalHandler(req, res);
+        return;
+      }
+
+      const middleware = middlewares[index++];
+      middleware(req, res, next);
+    };
+
+    next();
+  }
+
+  /**
+   * Handle MCP protocol requests
+   */
+  async handleMCPRequest(req, res) {
+    // Handle GET requests (healthcheck / browser probe)
+    if (req.method === 'GET') {
+      res.writeHead(200, {
+        'Content-Type': 'application/json',
+        'Access-Control-Allow-Origin': '*',
+        'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+        'Access-Control-Allow-Headers': 'Content-Type, Authorization'
+      });
+      res.end(JSON.stringify({
+        status: 'ok',
+        name: 'ai-brain-remote',
+        version: '0.1.0',
+        protocolVersion: '2024-11-05'
+      }));
+      return;
+    }
+
+    // Only accept POST requests for JSON-RPC
+    if (req.method !== 'POST') {
+      res.writeHead(405, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        jsonrpc: '2.0',
+        error: { code: -32600, message: 'Method not allowed. Use POST.' }
+      }));
+      return;
+    }
+
+    // Read request body
+    let body = '';
+    req.on('data', chunk => { body += chunk.toString(); });
+    req.on('end', async () => {
+      try {
+        const request = JSON.parse(body);
+
+        // Allow initialize and ping without auth so MCP handshake / probes pass cleanly
+        const isOpenMethod = request.method === 'initialize' || request.method === 'ping';
+
+        if (this.tokenHash && !isOpenMethod) {
+          const token = extractToken(req);
+          if (!token || hashToken(token) !== this.tokenHash) {
+            res.writeHead(401, {
+              'Content-Type': 'application/json',
+              'Access-Control-Allow-Origin': '*',
+              'Access-Control-Allow-Headers': 'Content-Type, Authorization'
+            });
+            res.end(JSON.stringify({
+              jsonrpc: '2.0',
+              id: request.id || null,
+              error: {
+                code: -32001,
+                message: 'Unauthorized: Missing or invalid authentication token'
+              }
+            }));
+            return;
+          }
+        }
+
+        const response = await this.processRequest(request);
+        
+        res.writeHead(200, { 
+          'Content-Type': 'application/json',
+          'Access-Control-Allow-Origin': '*',
+          'Access-Control-Allow-Methods': 'POST, OPTIONS',
+          'Access-Control-Allow-Headers': 'Content-Type, Authorization'
+        });
+        res.end(JSON.stringify(response));
+      } catch (error) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          jsonrpc: '2.0',
+          error: {
+            code: -32700,
+            message: 'Parse error: ' + error.message
+          }
+        }));
+      }
+    });
+  }
+
+  /**
+   * Handle CORS preflight
+   */
+  handleOptions(req, res) {
+    res.writeHead(204, {
+      'Access-Control-Allow-Origin': '*',
+      'Access-Control-Allow-Methods': 'POST, OPTIONS',
+      'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+      'Access-Control-Max-Age': '86400'
+    });
+    res.end();
+  }
+
+  /**
+   * Process MCP JSON-RPC request
+   */
+  async processRequest(request) {
+    const { method, params, id } = request;
+
+    try {
+      let result;
+
+      switch (method) {
+        case 'initialize':
+          result = await this.handleInitialize(params);
+          break;
+
+        case 'tools/list':
+          result = await this.handleToolsList();
+          break;
+
+        case 'tools/call':
+          result = await this.handleToolCall(params);
+          break;
+
+        default:
+          throw { code: -32601, message: `Method not found: ${method}` };
+      }
+
+      return {
+        jsonrpc: '2.0',
+        id,
+        result
+      };
+    } catch (error) {
+      return {
+        jsonrpc: '2.0',
+        id,
+        error: {
+          code: error.code || -32603,
+          message: error.message || 'Internal error'
+        }
+      };
+    }
+  }
+
+  async handleInitialize(params) {
+    return {
+      protocolVersion: '2024-11-05',
+      serverInfo: {
+        name: 'ai-brain-remote',
+        version: '0.1.0'
+      },
+      capabilities: {
+        tools: {}
+      }
+    };
+  }
+
+  async handleToolsList() {
+    return {
+      tools: getRemoteToolsList()
+    };
+  }
+
+  async handleToolCall(params) {
+    const { name, arguments: args } = params;
+    return await executeRemoteTool(name, args);
+  }
+
+  /**
+   * REST API handler for Chrome Extension and automation bridges
+   */
+  async handleApiRequest(req, res, urlPath) {
+    const sendJson = (statusCode, data) => {
+      res.writeHead(statusCode, {
+        'Content-Type': 'application/json',
+        'Access-Control-Allow-Origin': '*',
+        'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+        'Access-Control-Allow-Headers': 'Content-Type, Authorization'
+      });
+      res.end(JSON.stringify(data));
+    };
+
+    try {
+      if (req.method === 'GET' && urlPath === '/api/pending') {
+        const reqUrl = new URL(req.url || '/api/pending', `http://${req.headers.host || '127.0.0.1'}`);
+        const filterProvider = reqUrl.searchParams.get('provider');
+        const pending = listPendingConsultations(1, filterProvider || null);
+        if (!pending || pending.length === 0) {
+          sendJson(200, { pending: false, consultation: null });
+          return;
+        }
+        const db = getDatabase();
+        const full = db.prepare('SELECT * FROM consultations WHERE id = ?').get(pending[0].id);
+        sendJson(200, {
+          pending: true,
+          consultation: this.formatConsultationForDispatch(full)
+        });
+        return;
+      }
+
+      if (req.method === 'GET' && urlPath === '/api/projects') {
+        const reqUrl = new URL(req.url || '/api/projects', `http://${req.headers.host || '127.0.0.1'}`);
+        const rootOverride = reqUrl.searchParams.get('projectsRoot') || this.projectsRoot;
+        const projects = discoverProjects({ projectsRoot: rootOverride });
+        sendJson(200, { ok: true, projectsRoot: rootOverride, projects });
+        return;
+      }
+
+      if (req.method === 'GET' && urlPath === '/api/handoffs') {
+        const reqUrl = new URL(req.url || '/api/handoffs', `http://${req.headers.host || '127.0.0.1'}`);
+        const workspace = reqUrl.searchParams.get('workspace') || null;
+        const status = reqUrl.searchParams.get('status') || null;
+        const handoffs = listInboundHandoffs({ workspaceRoot: workspace, status });
+        sendJson(200, { ok: true, handoffs });
+        return;
+      }
+
+      if (req.method === 'GET' && urlPath === '/api/quota') {
+        sendJson(200, { ok: true, lanes: getProviderLaneStates() });
+        return;
+      }
+
+      if (req.method === 'GET' && urlPath === '/api/reload-check') {
+        const reload = extensionNeedsReload;
+        extensionNeedsReload = false;
+        sendJson(200, { reload });
+        return;
+      }
+
+      if (req.method === 'POST' && urlPath === '/api/trigger-reload') {
+        extensionNeedsReload = true;
+        sendJson(200, { success: true, message: 'Extension reload signal queued' });
+        return;
+      }
+
+      if (req.method === 'GET' && (urlPath === '/api/status' || urlPath === '/api/healthz')) {
+        const db = getDatabase();
+        const pendingCount = db.prepare("SELECT count(*) as count FROM consultations WHERE status = 'READY_FOR_CLAUDE'").get().count;
+        const claimedCount = db.prepare("SELECT count(*) as count FROM consultations WHERE status = 'CLAIMED_BY_CLAUDE'").get().count;
+        const readyAntigravityCount = db.prepare("SELECT count(*) as count FROM consultations WHERE status = 'READY_FOR_ANTIGRAVITY'").get().count;
+        sendJson(200, {
+          ok: true,
+          status: 'ok',
+          pendingCount,
+          claimedCount,
+          readyAntigravityCount,
+          wsClients: this.wsHub ? this.wsHub.clients.size : 0,
+          lanes: getProviderLaneStates(),
+          uptime: process.uptime()
+        });
+        return;
+      }
+
+      if (req.method === 'POST') {
+        let body = '';
+        req.on('data', chunk => { body += chunk.toString(); });
+        req.on('end', async () => {
+          try {
+            const data = body ? JSON.parse(body) : {};
+
+            if (urlPath === '/api/claim') {
+              const { consultationId, agentName } = data;
+              if (!consultationId) {
+                sendJson(400, { error: 'consultationId is required' });
+                return;
+              }
+              const claimed = claimConsultation(consultationId, agentName || 'claude_extension', 600, true);
+              if (claimed) {
+                const cProv = claimed.provider || (String(agentName || '').includes('gemini') ? 'gemini' : 'claude');
+                setProviderLaneState(cProv, { state: 'BUSY', cooldownUntil: null, lastError: null });
+              }
+              sendJson(200, { success: !!claimed, consultation: claimed, leaseToken: claimed?.lease_token ?? null });
+              return;
+            }
+
+            if (urlPath === '/api/respond') {
+              const { consultationId, responseText, metadata, leaseToken } = data;
+              if (!consultationId || !responseText) {
+                sendJson(400, { error: 'consultationId and responseText are required' });
+                return;
+              }
+              const db = getDatabase();
+              const existingRow = db.prepare('SELECT * FROM consultations WHERE id = ?').get(consultationId);
+              let snapshot = {};
+              if (existingRow?.context_snapshot) {
+                try { snapshot = JSON.parse(existingRow.context_snapshot); } catch {}
+              }
+              const snapProvider = (existingRow?.provider || snapshot?.provider || metadata?.provider || 'claude').toLowerCase() === 'gemini' ? 'gemini' : 'claude';
+
+              // Fail-closed: reject Gemini/Claude transient error banners instead of saving them as DONE answers
+              const classifiedErr = classifyProviderErrorText(responseText, {
+                expectedSentinel: metadata?.expectedSentinel || snapshot?.expectedSentinel || '',
+                isErrorDomNode: Boolean(metadata?.isErrorDomNode)
+              });
+              if (metadata?.transientError || classifiedErr.isError) {
+                const errReason = metadata?.reason || classifiedErr.reason || 'provider_transient_error';
+                const errClass = classifiedErr.errorClass === 'rate_limit' ? 'rate_limit' : 'provider_transient_error';
+                const failedRow = failConsultation(consultationId, errReason, {
+                  errorClass: errClass,
+                  transientError: true,
+                  responseTextPreview: String(responseText).slice(0, 240),
+                  chatUrl: metadata?.chatUrl || null
+                });
+                const breakerState = this.circuitBreaker.recordFailure({
+                  provider: snapProvider,
+                  requestHash: snapshot?.requestHash || null,
+                  topicHash: snapshot?.topicHash || null,
+                  errorClass: errClass
+                });
+                const deadThreadTarget = metadata?.threadId || snapshot?.threadId || null;
+                if (deadThreadTarget) {
+                  try { retireThread(deadThreadTarget, { state: 'dead', errorClass: errClass }); } catch {}
+                }
+                if (metadata?.chatUrl) {
+                  try { retireThread(metadata.chatUrl, { state: 'dead', errorClass: errClass }); } catch {}
+                }
+                setProviderLaneState(snapProvider, {
+                  state: breakerState.state === 'OPEN' ? 'COOLDOWN' : 'READY',
+                  cooldownUntil: breakerState.state === 'OPEN' ? Math.ceil(breakerState.openUntil / 1000) : null,
+                  lastError: errReason
+                });
+                sendJson(200, {
+                  success: false,
+                  failed: true,
+                  transientError: true,
+                  errorClass: errClass,
+                  reason: errReason,
+                  consultation: failedRow
+                });
+                return;
+              }
+
+              let recordedTurn = false;
+              const persistSuccessMetadata = (rowObj) => {
+                if (recordedTurn || !rowObj) return;
+                recordedTurn = true;
+                this.circuitBreaker.recordSuccess({
+                  provider: snapProvider,
+                  requestHash: snapshot?.requestHash || null,
+                  topicHash: snapshot?.topicHash || null
+                });
+                setProviderLaneState(snapProvider, { state: 'READY', cooldownUntil: null, lastError: null });
+                const rawThread = metadata?.threadId || snapshot?.threadId || rowObj.task_id || rowObj.id;
+                const threadId = rawThread && String(rawThread).includes(':') ? rawThread : `${snapProvider}:${rawThread}`;
+                if (rawThread && metadata?.chatUrl) {
+                  recordThreadTurn(threadId, rowObj.task_id, metadata.chatUrl, {
+                    provider: snapProvider,
+                    workspace: snapshot?.workspaceRoot || null,
+                    role: snapshot?.role || 'author',
+                    model: metadata?.observedModel || snapshot?.modelPreference || null,
+                    mode: snapshot?.mode || null,
+                    tokensEst: Number(metadata?.tokensEst || snapshot?.estimatedTokens || Math.ceil(String(responseText).length / 4))
+                  });
+                }
+              };
+
+              const updated = submitConsultationResponse(consultationId, responseText, metadata || {}, {
+                leaseToken,
+                onBeforeNotify: persistSuccessMetadata
+              });
+              if (!updated) {
+                sendJson(409, { error: 'stale_lease_token', message: 'Response rejected: stale leaseToken or consultation closed' });
+                return;
+              }
+              persistSuccessMetadata(updated);
+
+              sendJson(200, { success: true, consultation: updated });
+              return;
+            }
+
+            if (urlPath === '/api/rate-limited') {
+              const { consultationId, reason, provider, cooldownSeconds, retryAfterMs } = data;
+              const db = getDatabase();
+              const existing = consultationId ? db.prepare('SELECT provider, attempt_count FROM consultations WHERE id = ?').get(consultationId) : null;
+              const normProv = (provider || existing?.provider || 'claude').toLowerCase() === 'gemini' ? 'gemini' : 'claude';
+              const attempts = existing?.attempt_count || 1;
+              const computedCooldown = cooldownSeconds !== undefined
+                ? Math.max(0, Number(cooldownSeconds))
+                : (retryAfterMs ? Math.ceil(Number(retryAfterMs) / 1000) : Math.min(300, 15 * Math.pow(2, Math.max(0, attempts - 1))));
+              const now = Math.floor(Date.now() / 1000);
+
+              if (consultationId) {
+                releaseConsultation(consultationId, reason || 'rate_limited', {
+                  cooldownSeconds: computedCooldown,
+                  maxAttempts: 3
+                });
+              }
+              setProviderLaneState(normProv, {
+                state: 'COOLDOWN',
+                cooldownUntil: now + Math.max(5, computedCooldown),
+                lastError: reason || 'rate_limited'
+              });
+              sendJson(200, { success: true, released: true, provider: normProv, cooldownSeconds: computedCooldown });
+              return;
+            }
+
+            if (urlPath === '/api/fail') {
+              const { consultationId, reason, provider, errorClass, transientError, deadThread } = data;
+              if (consultationId) {
+                const failed = failConsultation(consultationId, reason || 'execution_failed', {
+                  errorClass: errorClass || (transientError ? 'provider_transient_error' : 'execution_failed'),
+                  transientError: Boolean(transientError),
+                  deadThread: Boolean(deadThread)
+                });
+                const normProv = (provider || failed?.provider || 'claude').toLowerCase() === 'gemini' ? 'gemini' : 'claude';
+                let snap = {};
+                if (failed?.context_snapshot) {
+                  try { snap = JSON.parse(failed.context_snapshot); } catch {}
+                }
+                if (deadThread || String(reason || '').includes('thread_continuity_broken')) {
+                  if (snap.threadId) {
+                    try { retireThread(snap.threadId, { state: 'dead', errorClass: errorClass || 'permanent' }); } catch {}
+                  }
+                  if (snap.chatUrl) {
+                    try { retireThread(snap.chatUrl, { state: 'dead', errorClass: errorClass || 'permanent' }); } catch {}
+                  }
+                }
+                if (transientError || /provider_transient_error|timeout/i.test(String(reason || ''))) {
+                  const breakerState = this.circuitBreaker.recordFailure({
+                    provider: normProv,
+                    requestHash: snap.requestHash || null,
+                    topicHash: snap.topicHash || null,
+                    errorClass: errorClass || 'transient'
+                  });
+                  setProviderLaneState(normProv, {
+                    state: breakerState.state === 'OPEN' ? 'COOLDOWN' : 'READY',
+                    cooldownUntil: breakerState.state === 'OPEN' ? Math.ceil(breakerState.openUntil / 1000) : null,
+                    lastError: reason || 'execution_failed'
+                  });
+                } else {
+                  setProviderLaneState(normProv, { state: 'READY', cooldownUntil: null, lastError: reason || 'execution_failed' });
+                }
+              }
+              sendJson(200, { success: true, failed: true });
+              return;
+            }
+
+            // Synchronous Ask Endpoint with Bounded Repo Clarification Loop & Exact-Thread Resume
+            if (urlPath === '/api/ask') {
+              const {
+                question,
+                provider,
+                forceNewChat = false,
+                effort,
+                mode,
+                modelPreference,
+                maxAutoHops = 5,
+                resumeConsultationId = null,
+                sessionKey = null,
+                taskId = null,
+                previousMode = null,
+                role = null,
+                workspaceRoot = null,
+                coalesce = false,
+                idleTtlSec = null,
+                maxThreadTurns = 12,
+                noBridge = false,
+                includeTree = null,
+                persist = false,
+                ephemeral = null,
+                rawUserPrompt = '',
+                allowVerbatim = false,
+                repoRoot = process.cwd()
+              } = data;
+              const effectiveIdleTtl = idleTtlSec !== null && idleTtlSec !== undefined
+                ? Number(idleTtlSec)
+                : ((workspaceRoot || sessionKey || persist) ? 14400 : 1800);
+              if (!question) {
+                sendJson(400, { error: 'question is required' });
+                return;
+              }
+              if (rawUserPrompt) {
+                const normProv = provider === 'gemini' ? 'gemini' : 'claude';
+                const lint = lintPeerPrompt(question, {
+                  provider: normProv,
+                  rawUserUtterance: rawUserPrompt,
+                  allowVerbatim
+                });
+                if (!lint.ok) {
+                  sendJson(400, {
+                    success: false,
+                    code: 'PROMPT_LINT_FAILED',
+                    issues: lint.issues,
+                    error: `Prompt blocked by anti-verbatim guard: ${lint.issues.map(i => i.message).join(' | ')}`
+                  });
+                  return;
+                }
+              }
+
+              const db = getDatabase();
+              const safeMaxHops = Math.max(0, Math.min(10, Number(maxAutoHops ?? 5)));
+              let resolvedMode = mode || 'analysis';
+              const requestedAuto = !provider || String(provider).toLowerCase() === 'auto';
+              const estPromptTokens = data.estimatedTokens || Math.ceil(question.length / 4);
+              let normProvider = (!resumeConsultationId && requestedAuto)
+                ? resolveCliProvider(null, {
+                    question,
+                    fileCount: data.filesTouched || 0,
+                    estimatedTokens: estPromptTokens,
+                    mode: resolvedMode
+                  }).provider
+                : (String(provider || '').toLowerCase() === 'gemini' ? 'gemini' : 'claude');
+
+              const laneStates = getProviderLaneStates();
+              const allowAutoFailover = data.allowProviderFailover !== undefined
+                ? Boolean(data.allowProviderFailover)
+                : requestedAuto;
+
+              let quotaPlan = null;
+              if (!resumeConsultationId && !data.forceEffort) {
+                const baselineEffort = effort
+                  ? String(effort).toLowerCase()
+                  : (normProvider === 'gemini'
+                      ? routeNeonEffort({
+                          text: question,
+                          filesTouched: data.filesTouched || 1,
+                          estimatedTokens: estPromptTokens,
+                          mode: resolvedMode
+                        }).toLowerCase()
+                      : 'low');
+                quotaPlan = selectQuotaAwarePlan({
+                  provider: normProvider,
+                  idealEffort: baselineEffort,
+                  estimatedTokens: estPromptTokens,
+                  isCriticalFloor: Boolean(data.isCriticalFloor),
+                  claudeQuota: laneStates.claude?.quota || null,
+                  geminiQuota: laneStates.gemini?.quota || null,
+                  allowProviderFailover: allowAutoFailover
+                });
+                normProvider = quotaPlan.provider;
+              }
+
+              // Query Deduplication: Return cached response if identical query occurred recently
+              // Query Deduplication + Circuit Breaker Guard BEFORE creating consultation
+              const { requestHash, topicHash } = computeRequestSignature({
+                provider: normProvider,
+                sessionKey: sessionKey || workspaceRoot || '',
+                prompt: question,
+                mode: resolvedMode
+              });
+              const breakerCheck = this.circuitBreaker.checkAllowed({
+                provider: normProvider,
+                requestHash,
+                topicHash
+              });
+              if (!breakerCheck.allowed) {
+                if (requestedAuto && breakerCheck.failoverProvider) {
+                  normProvider = breakerCheck.failoverProvider;
+                } else {
+                  sendJson(503, {
+                    success: false,
+                    status: 'FAILED',
+                    errorClass: breakerCheck.errorClass,
+                    reason: breakerCheck.reason,
+                    retryAfterMs: breakerCheck.retryAfterMs,
+                    provider: normProvider,
+                    failoverProvider: breakerCheck.failoverProvider || null,
+                    error: `Circuit breaker open: ${breakerCheck.reason}`
+                  });
+                  return;
+                }
+              }
+
+              const queryHash = computeQueryHash(question, normProvider, resolvedMode);
+              if (!forceNewChat && !resumeConsultationId) {
+                const cached = recentQueryCache.get(queryHash);
+                if (cached && (Date.now() - cached.timestamp) < RECENT_QUERY_TTL_MS) {
+                  sendJson(200, {
+                    ...cached.response,
+                    cached: true,
+                    latencyMs: 0
+                  });
+                  return;
+                }
+
+                // In-flight dedup: if same query is already being processed, await its result
+                if (this.inFlightRequests.has(queryHash)) {
+                  try {
+                    const inflight = await this.inFlightRequests.get(queryHash);
+                    sendJson(200, { ...inflight, cached: true, latencyMs: 0 });
+                  } catch (err) {
+                    sendJson(500, { success: false, error: err.message });
+                  }
+                  return;
+                }
+              }
+
+              let activeThreadId = data.threadId || null;
+              let activeChatUrl = data.chatUrl || null;
+              let currentQuestion = question;
+              let effectiveForceNewChat = true;
+              let effectiveContinueChat = false;
+              let effectiveEphemeral = false;
+              let chatAction = 'NEW';
+              let chatActionReason = 'fresh_task';
+              let skipCache = !!resumeConsultationId || resolvedMode === 'propose';
+
+              if (resumeConsultationId) {
+                const parentRow = db.prepare('SELECT * FROM consultations WHERE id = ?').get(resumeConsultationId);
+                if (!parentRow) {
+                  sendJson(404, { success: false, error: `Parent consultation not found: ${resumeConsultationId}` });
+                  return;
+                }
+                let parentSnap = {};
+                let parentMeta = {};
+                try { parentSnap = JSON.parse(parentRow.context_snapshot || '{}'); } catch {}
+                try { parentMeta = JSON.parse(parentRow.response_metadata || '{}'); } catch {}
+
+                normProvider = provider ? (provider === 'gemini' ? 'gemini' : 'claude') : ((parentMeta.provider || parentSnap.provider || 'claude') === 'gemini' ? 'gemini' : 'claude');
+                resolvedMode = mode || parentMeta.mode || (parentSnap.mode === 'propose' ? 'edit' : parentSnap.mode) || 'analysis';
+                activeThreadId = parentMeta.threadId || parentSnap.threadId || `${normProvider}:${parentRow.id}`;
+                const storedThread = getActiveThread(activeThreadId);
+                activeChatUrl = parentMeta.chatUrl || storedThread?.chat_url || parentSnap.chatUrl || null;
+                effectiveForceNewChat = false;
+                effectiveContinueChat = true;
+                chatAction = 'SAME';
+                chatActionReason = 'explicit_resume';
+                skipCache = true;
+
+                if (!question.includes('<clarification_reply') && !question.includes('<consultation')) {
+                  currentQuestion = compileClarificationReply({
+                    consultationId: resumeConsultationId,
+                    userReply: question,
+                    resumeMode: resolvedMode
+                  });
+                }
+                if (!data.forceEffort) {
+                  quotaPlan = selectQuotaAwarePlan({
+                    provider: normProvider,
+                    idealEffort: effort ? String(effort).toLowerCase() : 'low',
+                    estimatedTokens: estPromptTokens,
+                    isCriticalFloor: Boolean(data.isCriticalFloor),
+                    claudeQuota: laneStates.claude?.quota || null,
+                    geminiQuota: laneStates.gemini?.quota || null,
+                    allowProviderFailover: false
+                  });
+                }
+              } else {
+                const lifecycle = decideChatLifecycle({
+                  forceNewChat: Boolean(forceNewChat || quotaPlan?.recommendNewChat),
+                  chatUrl: activeChatUrl,
+                  threadId: activeThreadId,
+                  sessionKey,
+                  taskId,
+                  provider: normProvider,
+                  mode: resolvedMode,
+                  role,
+                  model: modelPreference,
+                  workspaceRoot: workspaceRoot || null,
+                  coalesce: Boolean(coalesce),
+                  title: data.title || '',
+                  question,
+                  previousMode,
+                  ephemeral,
+                  persist: Boolean(persist),
+                  idleTtlSec: effectiveIdleTtl,
+                  maxTurns: maxThreadTurns
+                });
+                activeThreadId = lifecycle.threadId || activeThreadId;
+                activeChatUrl = lifecycle.chatUrl || activeChatUrl;
+                effectiveForceNewChat = lifecycle.forceNewChat;
+                effectiveContinueChat = lifecycle.continueChat;
+                effectiveEphemeral = Boolean(lifecycle.ephemeral);
+                chatAction = lifecycle.action;
+                chatActionReason = lifecycle.reason;
+
+                const existingThread = activeThreadId ? getActiveThread(activeThreadId) : null;
+                const turnIndex = (effectiveContinueChat && existingThread?.chat_url)
+                  ? (existingThread.turn_count || 1) + 1
+                  : 1;
+                const wantTree = includeTree === true
+                  || (includeTree !== false && (resolvedMode === 'edit' || /\b(?:repo|repository|codebase|inspect|outline|src\/|extension\/|\.(?:js|ts|py|sql|json))\b/i.test(question)));
+                const repoTree = (!noBridge && turnIndex === 1 && wantTree)
+                  ? formatRepoTree(repoRoot, { maxEntries: normProvider === 'gemini' ? 250 : 120 })
+                  : '';
+                currentQuestion = injectInteractiveBridgeHint(currentQuestion, {
+                  turnIndex,
+                  noBridge: Boolean(noBridge),
+                  repoTree
+                });
+              }
+
+              const resolvedEffort = (quotaPlan && !data.forceEffort)
+                ? quotaPlan.effort
+                : (effort
+                    ? effort.toLowerCase()
+                    : (normProvider === 'gemini'
+                        ? routeNeonEffort({
+                            text: currentQuestion,
+                            filesTouched: data.filesTouched || 1,
+                            estimatedTokens: data.estimatedTokens || Math.ceil(currentQuestion.length / 4),
+                            mode: resolvedMode
+                          }).toLowerCase()
+                        : 'low'));
+              const resolvedModel = modelPreference || quotaPlan?.modelPreference || (normProvider === 'gemini' ? 'Neon' : undefined);
+              const startTime = Date.now();
+              const autoResolved = [];
+              let hop = 0;
+
+              // Register in-flight dedup Promise so concurrent identical requests await this result
+              let resolveInflight, rejectInflight;
+              if (!forceNewChat && !resumeConsultationId) {
+                const inflightPromise = new Promise((res, rej) => { resolveInflight = res; rejectInflight = rej; });
+                this.inFlightRequests.set(queryHash, inflightPromise);
+              }
+
+              const releaseSessionLock = activeThreadId ? await this.acquireSessionLock(activeThreadId) : null;
+              try {
+                // Re-check thread state inside lock in case a concurrent turn on same sessionKey just bound chatUrl
+                if (!resumeConsultationId && !forceNewChat && activeThreadId && effectiveForceNewChat) {
+                  const lockedLifecycle = decideChatLifecycle({
+                    forceNewChat: false,
+                    threadId: activeThreadId,
+                    sessionKey,
+                    taskId,
+                    provider: normProvider,
+                    mode: resolvedMode,
+                    role,
+                    model: modelPreference,
+                    workspaceRoot: workspaceRoot || null,
+                    coalesce: Boolean(coalesce),
+                    previousMode,
+                    ephemeral,
+                    persist: Boolean(persist),
+                    idleTtlSec: effectiveIdleTtl,
+                    maxTurns: maxThreadTurns
+                  });
+                  if (lockedLifecycle.action === 'SAME' && lockedLifecycle.chatUrl) {
+                    activeChatUrl = lockedLifecycle.chatUrl;
+                    effectiveForceNewChat = false;
+                    effectiveContinueChat = true;
+                    chatAction = 'SAME';
+                    chatActionReason = lockedLifecycle.reason;
+                  }
+                }
+
+              while (true) {
+                const consult = createConsultation({
+                  taskId: null,
+                  title: currentQuestion.slice(0, 40),
+                  question: currentQuestion,
+                  skipCache: skipCache || hop > 0,
+                  contextSnapshot: JSON.stringify({
+                    provider: normProvider,
+                    mode: resolvedMode,
+                    role: role || undefined,
+                    workspaceRoot: workspaceRoot || undefined,
+                    requestHash,
+                    topicHash,
+                    rawPrompt: true,
+                    threadId: activeThreadId || undefined,
+                    chatUrl: activeChatUrl || undefined,
+                    forceNewChat: effectiveForceNewChat,
+                    continueChat: effectiveContinueChat,
+                    ephemeral: effectiveEphemeral,
+                    reasoningEffort: resolvedEffort,
+                    modelPreference: resolvedModel,
+                    recommendAccountRotation: Boolean(quotaPlan?.recommendAccountRotation),
+                    preferredAlternateLabel: quotaPlan?.preferredAlternateLabel || undefined,
+                    quotaZone: quotaPlan?.zone || undefined,
+                    remainingPct: quotaPlan?.remainingPct ?? undefined
+                  })
+                });
+
+                const timeoutMs = (resolvedEffort === 'high' || resolvedEffort === 'extra' || resolvedEffort === 'max' || normProvider === 'gemini') ? 240000 : 90000;
+                const turnOutcome = await this.awaitConsultationTurn(consult.id, normProvider, timeoutMs);
+                if (!turnOutcome.ok) {
+                  let failMeta = {};
+                  try {
+                    const rowFail = db.prepare('SELECT response_metadata FROM consultations WHERE id = ?').get(consult.id);
+                    failMeta = JSON.parse(rowFail?.response_metadata || '{}');
+                  } catch {}
+                  const errClass = failMeta.errorClass || (turnOutcome.statusCode === 504 ? 'timeout' : 'execution_failed');
+                  if (resolveInflight) {
+                    this.inFlightRequests.delete(queryHash);
+                    resolveInflight({
+                      success: false,
+                      status: 'FAILED',
+                      errorClass: errClass,
+                      error: turnOutcome.error,
+                      consultationId: consult.id
+                    });
+                  }
+                  sendJson(failMeta.transientError ? 502 : turnOutcome.statusCode, {
+                    success: false,
+                    status: 'FAILED',
+                    errorClass: errClass,
+                    transientError: Boolean(failMeta.transientError),
+                    chatUrl: failMeta.chatUrl || activeChatUrl || null,
+                    error: turnOutcome.error,
+                    consultationId: consult.id
+                  });
+                  return;
+                }
+
+                const row = turnOutcome.row;
+                let rowMeta = {};
+                try { rowMeta = JSON.parse(row.response_metadata || '{}'); } catch {}
+                const postErr = classifyProviderErrorText(row.response_text, {
+                  expectedSentinel: rowMeta?.expectedSentinel || ''
+                });
+                if (postErr.isError) {
+                  const errClass = postErr.errorClass === 'rate_limit' ? 'rate_limit' : 'provider_transient_error';
+                  this.circuitBreaker.recordFailure({
+                    provider: normProvider,
+                    requestHash,
+                    topicHash,
+                    errorClass: errClass
+                  });
+                  if (activeThreadId) {
+                    try { retireThread(activeThreadId, { state: 'dead', errorClass: errClass }); } catch {}
+                  }
+                  if (resolveInflight) {
+                    this.inFlightRequests.delete(queryHash);
+                    resolveInflight({
+                      success: false,
+                      status: 'FAILED',
+                      errorClass: errClass,
+                      error: postErr.reason || 'provider_transient_error',
+                      consultationId: consult.id
+                    });
+                  }
+                  sendJson(502, {
+                    success: false,
+                    status: 'FAILED',
+                    errorClass: errClass,
+                    transientError: true,
+                    chatUrl: rowMeta.chatUrl || activeChatUrl || null,
+                    error: postErr.reason || 'provider_transient_error',
+                    consultationId: consult.id
+                  });
+                  return;
+                }
+                const boundThreadId = rowMeta.threadId || activeThreadId || `${normProvider}:${consult.id}`;
+                const storedThread = getActiveThread(boundThreadId);
+                const boundChatUrl = rowMeta.chatUrl || storedThread?.chat_url || activeChatUrl || null;
+                activeThreadId = boundThreadId;
+                activeChatUrl = boundChatUrl;
+
+                const clarification = extractClarificationRequest(row.response_text);
+                const canAutoResolve = clarification.needsClarification
+                  && clarification.kind !== 'PROPOSAL'
+                  && clarification.userQuestions.length === 0
+                  && clarification.codeQuestions.length > 0
+                  && hop < safeMaxHops;
+
+                if (canAutoResolve) {
+                  const resolution = resolveCodeQuestions(clarification.codeQuestions, {
+                    repoRoot,
+                    provider: normProvider
+                  });
+                  autoResolved.push(...resolution.resolved.map(r => ({ hop: hop + 1, type: r.type, ref: r.ref })));
+
+                  if (resolution.resolved.length > 0 && resolution.unresolved.length === 0) {
+                    currentQuestion = compileClarificationReply({
+                      consultationId: consult.id,
+                      codeContext: resolution.formattedContext,
+                      resumeMode: resolvedMode
+                    });
+                    effectiveForceNewChat = false;
+                    effectiveContinueChat = true;
+                    skipCache = true;
+                    hop++;
+                    continue;
+                  }
+
+                  // Escalate unresolved repo lookups without guessing
+                  return this.parkClarificationResponse(sendJson, consult.id, row, rowMeta, {
+                    status: 'NEEDS_USER_INPUT',
+                    clarificationKind: 'USER',
+                    proposal: clarification.proposal || '',
+                    userQuestions: resolution.unresolved,
+                    autoResolved,
+                    threadId: boundThreadId,
+                    chatUrl: boundChatUrl,
+                    provider: normProvider,
+                    mode: resolvedMode,
+                    hopCount: hop,
+                    startTime
+                  });
+                }
+
+                if (clarification.needsClarification) {
+                  const clarificationStatus = clarification.kind === 'PROPOSAL' ? 'PROPOSAL_READY' : 'NEEDS_USER_INPUT';
+                  const userQuestions = [
+                    ...clarification.userQuestions,
+                    ...clarification.codeQuestions.map(q => ({ ...q, type: 'user', reason: 'auto_hop_budget_or_mixed' }))
+                  ];
+                  return this.parkClarificationResponse(sendJson, consult.id, row, rowMeta, {
+                    status: clarificationStatus,
+                    clarificationKind: clarification.kind,
+                    proposal: clarification.proposal || '',
+                    userQuestions,
+                    autoResolved,
+                    threadId: boundThreadId,
+                    chatUrl: boundChatUrl,
+                    provider: normProvider,
+                    mode: resolvedMode,
+                    hopCount: hop,
+                    startTime
+                  });
+                }
+
+                const finalResponse = {
+                  success: true,
+                  status: 'DONE',
+                  chatAction,
+                  chatActionReason,
+                  ephemeral: effectiveEphemeral,
+                  needsClarification: false,
+                  autoResolved,
+                  provider: normProvider,
+                  consultationId: consult.id,
+                  threadId: boundThreadId,
+                  chatUrl: boundChatUrl,
+                  responseText: row.response_text,
+                  quotaAdjusted: Boolean(quotaPlan?.adjusted),
+                  quotaZone: quotaPlan?.zone || 'HEALTHY',
+                  remainingPct: quotaPlan?.remainingPct ?? null,
+                  quotaReason: quotaPlan?.reason || null,
+                  recommendAccountRotation: Boolean(quotaPlan?.recommendAccountRotation),
+                  latencyMs: Date.now() - startTime
+                };
+                if (!resumeConsultationId && resolvedMode !== 'propose') {
+                  recentQueryCache.set(queryHash, { response: finalResponse, timestamp: Date.now() });
+                  if (recentQueryCache.size > 100) {
+                    const oldest = recentQueryCache.keys().next().value;
+                    recentQueryCache.delete(oldest);
+                  }
+                  // Resolve in-flight dedup waiters
+                  if (resolveInflight) {
+                    this.inFlightRequests.delete(queryHash);
+                    resolveInflight(finalResponse);
+                  }
+                }
+                sendJson(200, finalResponse);
+                return;
+              }
+              } finally {
+                if (releaseSessionLock) releaseSessionLock();
+              }
+            }
+
+            if (urlPath === '/api/handoff') {
+              const result = createInboundHandoff({
+                ...data,
+                projectsRoot: data.projectsRoot || this.projectsRoot
+              });
+              sendJson(200, result);
+              return;
+            }
+
+            if (urlPath === '/api/quota') {
+              const { provider, quota } = data || {};
+              const normProv = String(provider || 'claude').toLowerCase() === 'gemini' ? 'gemini' : 'claude';
+              const normalized = normProv === 'gemini'
+                ? normalizeGeminiQuota(quota || {})
+                : normalizeClaudeQuota(quota || {});
+              const merged = {
+                ...(quota && typeof quota === 'object' ? quota : {}),
+                ...normalized,
+                updatedAt: Math.floor(Date.now() / 1000)
+              };
+              setProviderQuota(normProv, merged);
+              sendJson(200, {
+                ok: true,
+                provider: normProv,
+                zone: merged.zone,
+                remainingPct: merged.remainingPct,
+                quota: merged
+              });
+              return;
+            }
+
+            if (urlPath === '/api/log') {
+              if (data && data.msg) {
+                console.log(`[EXT] ${data.msg}`);
+              }
+              sendJson(200, { ok: true });
+              return;
+            }
+
+            sendJson(404, { error: 'Endpoint not found' });
+          } catch (err) {
+            // Clean up in-flight dedup entry on error
+            if (typeof rejectInflight === 'function') {
+              this.inFlightRequests.delete(queryHash);
+              rejectInflight(err);
+            }
+            sendJson(500, { error: err.message });
+          }
+        });
+        return;
+      }
+
+      sendJson(405, { error: 'Method not allowed' });
+    } catch (error) {
+      sendJson(500, { error: error.message });
+    }
+  }
+
+  /**
+   * Start HTTP server
+   */
+  start() {
+    return new Promise((resolve, reject) => {
+      // Initialize database
+      initDatabase();
+
+      // Create HTTP server
+      this.server = createServer((req, res) => {
+        // Handle CORS preflight
+        if (req.method === 'OPTIONS') {
+          this.handleOptions(req, res);
+          return;
+        }
+
+        const urlPath = req.url ? req.url.split('?')[0] : '/';
+
+        // REST API for Chrome Extension and Autonomous Bridge
+        if (urlPath.startsWith('/api/')) {
+          this.handleApiRequest(req, res, urlPath);
+          return;
+        }
+
+        // Handle GET requests (healthcheck / OAuth metadata / Claude handshake probe)
+        if (req.method === 'GET') {
+          const origin = `https://${req.headers.host || `127.0.0.1:${this.port}`}`;
+
+          // RFC 9728 — OAuth 2.0 Protected Resource Metadata
+          // Claude Web probes this during connector registration
+          if (urlPath === '/.well-known/oauth-protected-resource') {
+            res.writeHead(200, {
+              'Content-Type': 'application/json',
+              'Access-Control-Allow-Origin': '*',
+              'Access-Control-Allow-Methods': 'GET, OPTIONS',
+              'Access-Control-Allow-Headers': 'Content-Type, Authorization'
+            });
+            res.end(JSON.stringify({
+              resource: origin,
+              authorization_servers: [],
+              bearer_methods_supported: ['header'],
+              resource_documentation: 'https://github.com/your-repo/bk',
+              introspection_endpoint_auth_methods_supported: []
+            }));
+            return;
+          }
+
+          // OAuth 2.0 Authorization Server Metadata (RFC 8414)
+          // Return minimal no-auth metadata so Claude knows no OAuth server is required
+          if (urlPath === '/.well-known/oauth-authorization-server') {
+            res.writeHead(200, {
+              'Content-Type': 'application/json',
+              'Access-Control-Allow-Origin': '*',
+              'Access-Control-Allow-Methods': 'GET, OPTIONS',
+              'Access-Control-Allow-Headers': 'Content-Type, Authorization'
+            });
+            res.end(JSON.stringify({
+              issuer: origin,
+              response_types_supported: [],
+              grant_types_supported: [],
+              token_endpoint_auth_methods_supported: []
+            }));
+            return;
+          }
+
+          // Health probe / browser root
+          res.writeHead(200, {
+            'Content-Type': 'application/json',
+            'Access-Control-Allow-Origin': '*',
+            'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+            'Access-Control-Allow-Headers': 'Content-Type, Authorization'
+          });
+          res.end(JSON.stringify({
+            status: 'ok',
+            name: 'ai-brain-remote',
+            version: '0.1.0',
+            protocolVersion: '2024-11-05'
+          }));
+          return;
+        }
+
+        // Run rate limiting
+        this.runMiddleware([this.rateLimiter.middleware()], req, res, () => {
+          this.handleMCPRequest(req, res);
+        });
+      });
+
+      // Handle WebSocket upgrade for instant Chrome Extension push & keep-alive
+      this.server.on('upgrade', (req, socket, head) => {
+        const client = this.wsHub.handleUpgrade(req, socket, head);
+        if (client) {
+          // Immediately flush any pending jobs upon client connect
+          try {
+            const pending = listPendingConsultations(1);
+            if (pending && pending.length > 0) {
+              const formatted = this.formatConsultationForDispatch(pending[0]);
+              this.wsHub.send(client, { type: 'job', consultation: formatted });
+            }
+          } catch {}
+        }
+      });
+
+      this.server.listen(this.port, this.host, () => {
+        console.log(`🧠 Remote MCP Server listening on http://${this.host}:${this.port}`);
+        console.log(`   Protocol: Streamable HTTP MCP + RFC 6455 WebSocket`);
+        console.log(`   RBAC: Consultation workflow only`);
+        console.log(`   Auth: ${this.tokenHash ? 'Enabled (Bearer token)' : 'Disabled (local only)'}`);
+        
+        RemoteMCPServer.activeServer = this;
+        this.wsHub.startHeartbeat(20000); // 20s heartbeat resets Chrome 116+ SW 30s idle timer
+
+        // Subscribe to newly created consultations for 0ms WebSocket push
+        this.unsubscribeConsultation = onConsultationCreated((consultation) => {
+          if (consultation && consultation.status === 'READY_FOR_CLAUDE') {
+            this.broadcastJob(consultation);
+          }
+        });
+
+        resolve();
+      });
+
+      this.server.on('error', (error) => {
+        console.error('Server error:', error);
+        reject(error);
+      });
+    });
+  }
+
+  parkClarificationResponse(sendJson, consultId, row, rowMeta, info) {
+    const db = getDatabase();
+    const parkMeta = {
+      ...rowMeta,
+      needsClarification: true,
+      clarificationKind: info.clarificationKind,
+      proposal: info.proposal,
+      userQuestions: info.userQuestions,
+      autoResolved: info.autoResolved,
+      threadId: info.threadId,
+      chatUrl: info.chatUrl,
+      provider: info.provider,
+      mode: info.mode,
+      hopCount: info.hopCount
+    };
+    db.prepare('UPDATE consultations SET response_metadata = ? WHERE id = ?').run(JSON.stringify(parkMeta), consultId);
+    sendJson(200, {
+      success: true,
+      status: info.status,
+      needsClarification: true,
+      clarificationKind: info.clarificationKind,
+      proposal: info.proposal,
+      userQuestions: info.userQuestions,
+      autoResolved: info.autoResolved,
+      provider: info.provider,
+      consultationId: consultId,
+      threadId: info.threadId,
+      chatUrl: info.chatUrl,
+      responseText: row.response_text,
+      latencyMs: Date.now() - info.startTime
+    });
+  }
+
+  awaitConsultationTurn(consultationId, provider, timeoutMs) {
+    const db = getDatabase();
+    const startTime = Date.now();
+    return new Promise((resolve) => {
+      let settled = false;
+      let pollInterval = null;
+      let unsubscribe = null;
+
+      const settle = (result) => {
+        if (settled) return;
+        settled = true;
+        if (unsubscribe) { try { unsubscribe(); } catch {} }
+        if (pollInterval) clearInterval(pollInterval);
+        resolve(result);
+      };
+
+      // Fast path: subscribe to in-process EventEmitter (zero polling overhead)
+      unsubscribe = onConsultationCompleted(consultationId, (row) => {
+        if (row.status === 'READY_FOR_ANTIGRAVITY') {
+          settle({ ok: true, row });
+        } else if (row.status === 'REJECTED') {
+          let reason = 'Consultation rejected';
+          try { const m = JSON.parse(row.response_metadata || '{}'); if (m.error || m.reason) reason = m.error || m.reason; } catch {}
+          settle({ ok: false, statusCode: 500, error: reason });
+        }
+      });
+
+      // Safety fallback: 5s SQLite poll (handles extension responses that arrive before listener)
+      pollInterval = setInterval(() => {
+        const row = db.prepare('SELECT status, response_text, response_metadata FROM consultations WHERE id = ?').get(consultationId);
+        if (row && row.status === 'READY_FOR_ANTIGRAVITY') {
+          settle({ ok: true, row });
+          return;
+        }
+        if (row && row.status === 'REJECTED') {
+          let reason = 'Consultation rejected';
+          try { const m = JSON.parse(row.response_metadata || '{}'); if (m.error || m.reason) reason = m.error || m.reason; } catch {}
+          settle({ ok: false, statusCode: 500, error: reason });
+          return;
+        }
+        if (Date.now() - startTime > timeoutMs) {
+          settle({ ok: false, statusCode: 504, error: `Timeout waiting for ${provider} response (${timeoutMs / 1000}s)` });
+        }
+      }, 5000);
+
+      // Also check immediately in case it's already done (race with extension)
+      setTimeout(() => {
+        if (settled) return;
+        const row = db.prepare('SELECT status, response_text, response_metadata FROM consultations WHERE id = ?').get(consultationId);
+        if (row && (row.status === 'READY_FOR_ANTIGRAVITY' || row.status === 'REJECTED')) {
+          if (row.status === 'READY_FOR_ANTIGRAVITY') settle({ ok: true, row });
+          else {
+            let reason = 'Consultation rejected';
+            try { const m = JSON.parse(row.response_metadata || '{}'); if (m.error || m.reason) reason = m.error || m.reason; } catch {}
+            settle({ ok: false, statusCode: 500, error: reason });
+          }
+        }
+      }, 50);
+    });
+  }
+
+  /**
+   * Formats raw consultation row with provider routing, model tier, and isolated thread URL
+   */
+  formatConsultationForDispatch(full) {
+    if (!full) return null;
+    let contextSnapshot = null;
+    if (full.context_snapshot) {
+      try {
+        contextSnapshot = JSON.parse(full.context_snapshot);
+      } catch {}
+    }
+
+    const provider = (contextSnapshot?.provider || 'claude').toLowerCase() === 'gemini' ? 'gemini' : 'claude';
+
+    const effortLevel = (contextSnapshot && contextSnapshot.reasoningEffort && contextSnapshot.reasoningEffort !== 'neon')
+      ? contextSnapshot.reasoningEffort
+      : (provider === 'gemini'
+          ? routeNeonEffort({
+              text: `${full.title} ${full.question}`,
+              filesTouched: contextSnapshot?.filesTouched || 1,
+              estimatedTokens: contextSnapshot?.estimatedTokens || Math.ceil((full.question || '').length / 4),
+              mode: contextSnapshot?.mode || 'analysis',
+              ambiguous: contextSnapshot?.ambiguous || false,
+              irreversible: contextSnapshot?.irreversible || false,
+              hasOracle: contextSnapshot?.hasOracle !== undefined ? contextSnapshot.hasOracle : true,
+              priorFailures: contextSnapshot?.priorFailures || 0
+            })
+          : routeEffort({
+              text: `${full.title} ${full.question}`,
+              filesTouched: contextSnapshot?.filesTouched || 1,
+              ambiguous: contextSnapshot?.ambiguous || false,
+              irreversible: contextSnapshot?.irreversible || false,
+              hasOracle: contextSnapshot?.hasOracle !== undefined ? contextSnapshot.hasOracle : true,
+              priorFailures: contextSnapshot?.priorFailures || 0
+            }));
+
+    const reasoningEffort = String(effortLevel).toLowerCase();
+    const modelPreference = contextSnapshot?.modelPreference
+      || (provider === 'gemini'
+          ? 'Neon'
+          : `Sonnet 5.5 ${reasoningEffort.charAt(0).toUpperCase() + reasoningEffort.slice(1)}`);
+
+    // Isolate thread URL tracking per provider so Gemini (/app) and Claude (/chat) never cross
+    const rawThread = contextSnapshot?.threadId || full.task_id || full.id;
+    const threadId = rawThread.startsWith(`${provider}:`) ? rawThread : `${provider}:${rawThread}`;
+    const activeThread = getActiveThread(threadId);
+
+    let continueChat = false;
+    let forceNewChat = false;
+    let chatUrl = null;
+    let turnIndex = 1;
+
+    if (contextSnapshot?.forceNewChat) {
+      forceNewChat = true;
+      continueChat = false;
+    } else if (contextSnapshot?.continueChat || activeThread?.chat_url) {
+      continueChat = true;
+      forceNewChat = false;
+      chatUrl = activeThread?.chat_url || contextSnapshot?.chatUrl || null;
+      turnIndex = (activeThread?.turn_count || 0) + 1;
+    } else {
+      forceNewChat = true;
+      continueChat = false;
+    }
+
+    return {
+      id: full.id,
+      taskId: full.task_id,
+      provider,
+      mode: contextSnapshot?.mode || 'analysis',
+      threadId,
+      title: full.title,
+      question: full.question,
+      contextSnapshot,
+      forceNewChat,
+      continueChat,
+      ephemeral: contextSnapshot?.ephemeral !== undefined
+        ? Boolean(contextSnapshot.ephemeral)
+        : (!continueChat && (contextSnapshot?.mode || 'analysis') === 'analysis'),
+      chatUrl,
+      turnIndex,
+      rawPrompt: contextSnapshot?.rawPrompt,
+      modelPreference,
+      reasoningEffort,
+      recommendAccountRotation: Boolean(contextSnapshot?.recommendAccountRotation),
+      preferredAlternateLabel: contextSnapshot?.preferredAlternateLabel || null,
+      quotaZone: contextSnapshot?.quotaZone || null,
+      createdAt: full.created_at
+    };
+  }
+
+  /**
+   * Broadcast a consultation job to all connected WebSocket extensions
+   */
+  broadcastJob(consultation) {
+    if (this.wsHub) {
+      const formatted = this.formatConsultationForDispatch(consultation);
+      this.wsHub.broadcast({ type: 'job', consultation: formatted });
+    }
+  }
+
+  static broadcastJob(consultation) {
+    if (RemoteMCPServer.activeServer) {
+      RemoteMCPServer.activeServer.broadcastJob(consultation);
+    }
+  }
+
+  /**
+   * Stop HTTP server
+   */
+  stop() {
+    return new Promise((resolve) => {
+      if (this.unsubscribeConsultation) {
+        this.unsubscribeConsultation();
+        this.unsubscribeConsultation = null;
+      }
+      if (this.wsHub) {
+        this.wsHub.stop();
+      }
+      if (RemoteMCPServer.activeServer === this) {
+        RemoteMCPServer.activeServer = null;
+      }
+      if (this.server) {
+        this.server.close(() => {
+          console.log('Remote MCP Server stopped');
+          resolve();
+        });
+      } else {
+        resolve();
+      }
+    });
+  }
+}
+
+// CLI entry point
+if (process.argv[1] && import.meta.url === `file:///${process.argv[1].replace(/\\/g, '/')}`) {
+  const tokenHash = process.env.MCP_TOKEN_HASH;
+  
+  if (!tokenHash) {
+    console.warn('⚠️  WARNING: No MCP_TOKEN_HASH set. Server will run WITHOUT authentication.');
+    console.warn('   This is only safe for local testing. Never expose to public internet.');
+  }
+
+  const server = new RemoteMCPServer({ tokenHash });
+  
+  server.start().catch(error => {
+    console.error('Failed to start server:', error);
+    process.exit(1);
+  });
+
+  // Graceful shutdown
+  process.on('SIGINT', async () => {
+    console.log('\nShutting down...');
+    await server.stop();
+    process.exit(0);
+  });
+}
+
+export default RemoteMCPServer;

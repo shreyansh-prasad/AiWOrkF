@@ -1,0 +1,47 @@
+{
+  "manifest_version": 3,
+  "name": "AI Brain — Autonomous Claude Bridge",
+  "version": "1.0.0",
+  "description": "Zero-intervention automated bridge connecting Claude Web Free with Antigravity IDE and Obsidian",
+  "permissions": [
+    "tabs",
+    "storage",
+    "alarms",
+    "scripting"
+  ],
+  "host_permissions": [
+    "https://claude.ai/*",
+    "https://gemini.google.com/*",
+    "http://127.0.0.1:4100/*",
+    "http://localhost:4100/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://claude.ai/*"
+      ],
+      "js": [
+        "handoff-ui.js",
+        "content.js"
+      ],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://gemini.google.com/*"
+      ],
+      "js": [
+        "handoff-ui.js",
+        "gemini-content.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "AI Brain Autonomous Claude Bridge"
+  }
+}

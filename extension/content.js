@@ -1,0 +1,2326 @@
+// AI Brain — Autonomous Claude Bridge Content Script
+// Injected into https://claude.ai/*
+console.log('[AI Brain Bridge] Content script active on Claude.ai');
+
+// Long-lived wake port: keeps MV3 Service Worker awake while Claude tab is open
+(function keepServiceWorkerAwake() {
+  try {
+    const port = chrome.runtime.connect({ name: 'claude_wake_port' });
+    port.onDisconnect.addListener(() => {
+      setTimeout(keepServiceWorkerAwake, 1000);
+    });
+  } catch {}
+})();
+
+// Full React pointer/mouse event simulation helper
+function fullClick(el) {
+  if (!el) return;
+  pointerClick(el);
+}
+
+function pointerClick(el) {
+  if (!el) return;
+  try {
+    el.focus();
+    const r = el.getBoundingClientRect();
+    const x = r.left + r.width / 2;
+    const y = r.top + r.height / 2;
+    const base = {
+      bubbles: true,
+      cancelable: true,
+      composed: true,
+      view: window,
+      clientX: x,
+      clientY: y,
+      screenX: x,
+      screenY: y,
+      button: 0,
+      pointerId: 1,
+      pointerType: 'mouse',
+      isPrimary: true,
+      width: 1,
+      height: 1
+    };
+    el.dispatchEvent(new PointerEvent('pointerover', { ...base, buttons: 0 }));
+    el.dispatchEvent(new MouseEvent('mouseover', { ...base, buttons: 0 }));
+    el.dispatchEvent(new PointerEvent('pointermove', { ...base, buttons: 0 }));
+    el.dispatchEvent(new MouseEvent('mousemove', { ...base, buttons: 0 }));
+    el.dispatchEvent(new PointerEvent('pointerdown', { ...base, buttons: 1, pressure: 0.5 }));
+    el.dispatchEvent(new MouseEvent('mousedown', { ...base, buttons: 1, detail: 1 }));
+    el.dispatchEvent(new PointerEvent('pointerup', { ...base, buttons: 0 }));
+    el.dispatchEvent(new MouseEvent('mouseup', { ...base, buttons: 0, detail: 1 }));
+    el.dispatchEvent(new MouseEvent('click', { ...base, buttons: 0, detail: 1 }));
+  } catch (err) {
+    try { el.click(); } catch {}
+  }
+}
+
+function pressKey(el, key, code, keyCode) {
+  if (!el) return;
+  for (const type of ['keydown', 'keypress', 'keyup']) {
+    el.dispatchEvent(new KeyboardEvent(type, {
+      key,
+      code,
+      keyCode,
+      which: keyCode,
+      charCode: type === 'keypress' ? keyCode : 0,
+      bubbles: true,
+      cancelable: true,
+      composed: true
+    }));
+  }
+}
+
+// Dispatch full hover + pointer event sequence to trigger Radix UI submenus (NO click to avoid toggling/dismissing)
+function triggerSubmenu(el) {
+  if (!el) return;
+  try {
+    el.focus();
+    const rect = el.getBoundingClientRect();
+    const x = rect.left + rect.width / 2;
+    const y = rect.top + rect.height / 2;
+    const opts = {
+      bubbles: true,
+      cancelable: true,
+      composed: true,
+      view: window,
+      clientX: x,
+      clientY: y,
+      screenX: x,
+      screenY: y,
+      button: 0,
+      pointerId: 1,
+      pointerType: 'mouse',
+      isPrimary: true
+    };
+
+    el.dispatchEvent(new PointerEvent('pointerover', { ...opts, buttons: 0 }));
+    el.dispatchEvent(new MouseEvent('mouseover', { ...opts, buttons: 0 }));
+    el.dispatchEvent(new PointerEvent('pointerenter', { ...opts, buttons: 0 }));
+    el.dispatchEvent(new MouseEvent('mouseenter', { ...opts, buttons: 0 }));
+    el.dispatchEvent(new PointerEvent('pointermove', { ...opts, buttons: 0 }));
+    el.dispatchEvent(new MouseEvent('mousemove', { ...opts, buttons: 0 }));
+  } catch {}
+}
+
+const wakeWaiters = new Set();
+
+function sleep(ms) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      wakeWaiters.delete(onTick);
+      clearTimeout(timer);
+      resolve();
+    };
+    const deadline = Date.now() + ms;
+    const onTick = () => {
+      if (Date.now() >= deadline) finish();
+    };
+    wakeWaiters.add(onTick);
+    const timer = setTimeout(finish, ms);
+  });
+}
+
+// Reactive DOM condition wait helper — resolves immediately when predicate matches
+async function waitForCondition(checkFn, timeoutMs = 2000, intervalMs = 30) {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    const res = checkFn();
+    if (res) return res;
+    await sleep(intervalMs);
+  }
+  return checkFn();
+}
+
+function closeMenus() {
+  if (typeof document !== 'undefined' && typeof document.dispatchEvent === 'function' && typeof KeyboardEvent === 'function') {
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true }));
+    document.dispatchEvent(new KeyboardEvent('keyup', { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true }));
+  }
+}
+
+/**
+ * Finds the model/effort button at the bottom of Claude's chat box
+ */
+function findModelButton() {
+  const allButtons = Array.from(document.querySelectorAll('button, [role="button"]'));
+  
+  // 1. Match button with "Sonnet"
+  const match = allButtons.find(b => {
+    const t = (b.innerText || '').toLowerCase();
+    return t.includes('sonnet') && !t.includes('upgrade');
+  });
+  if (match) return match;
+
+  // 2. Button near chat input that has "Effort" or "·"
+  return allButtons.find(b => {
+    const t = (b.innerText || '').toLowerCase();
+    return (t.includes('effort') || t.includes('·')) && !t.includes('upgrade');
+  });
+}
+
+/**
+ * Finds the exact "Effort" row in Claude's dropdown menu (ignoring wrapper divs)
+ */
+function findEffortRow() {
+  const candidates = Array.from(document.querySelectorAll('[role="menuitem"], [data-radix-collection-item], button'));
+  let match = candidates.find(el => {
+    const t = (el.innerText || '').trim();
+    return (t.startsWith('Effort') || t.includes('Effort\n') || t.includes('Effort ') || t.includes('Effort\t')) && 
+           !t.includes('Higher effort means') &&
+           isElementVisible(el);
+  });
+  if (match) return match;
+
+  // Fallback: search leaf elements containing text "Effort"
+  const allWithEffort = Array.from(document.querySelectorAll('*')).filter(el => {
+    const t = (el.innerText || '').trim();
+    return t.startsWith('Effort') && 
+           isElementVisible(el) &&
+           !t.includes('Higher effort means') &&
+           el.children.length <= 3;
+  });
+  return allWithEffort[allWithEffort.length - 1] || null;
+}
+
+/**
+ * Finds the specific target option in the submenu ("Extra", "High", "Medium", "Low", "Max")
+ */
+function findSubmenuOption(targetLevel) {
+  const norm = targetLevel.toLowerCase().trim();
+  const candidates = Array.from(document.querySelectorAll('[role="menuitem"], [role="menuitemradio"], [data-radix-collection-item], button, [data-state]'));
+
+  let match = candidates.find(el => {
+    if (!isElementVisible(el)) return false;
+    const t = (el.innerText || '').trim().toLowerCase();
+
+    if (norm === 'extra') {
+      return t === 'extra' || t.startsWith('extra\n') || t.startsWith('extra ');
+    } else if (norm === 'high') {
+      return (t === 'high' || t.startsWith('high\n') || t.startsWith('high ')) && !t.includes('higher effort means');
+    } else if (norm === 'medium') {
+      return t.startsWith('medium');
+    } else if (norm === 'low') {
+      return t === 'low' || t.startsWith('low\n') || t.startsWith('low ');
+    } else if (norm === 'max') {
+      return t.startsWith('max');
+    }
+    return false;
+  });
+  if (match) return match;
+
+  // Fallback leaf search
+  const leaves = Array.from(document.querySelectorAll('*')).filter(el => {
+    if (!isElementVisible(el) || el.children.length > 2) return false;
+    const t = (el.innerText || '').trim().toLowerCase();
+    if (norm === 'extra') return t === 'extra' || t.startsWith('extra');
+    if (norm === 'high') return (t === 'high' || t.startsWith('high')) && !t.includes('higher');
+    if (norm === 'medium') return t.startsWith('medium');
+    if (norm === 'low') return t === 'low' || t.startsWith('low');
+    if (norm === 'max') return t.startsWith('max');
+    return false;
+  });
+  return leaves[leaves.length - 1] || null;
+}
+
+/**
+ * Clean, single-shot effort switch without polling loops
+ */
+async function switchClaudeEffortLevel(targetLevel = 'extra') {
+  targetLevel = targetLevel.toLowerCase().trim();
+  const btn = findModelButton();
+  if (!btn) return false;
+
+  const currentText = (btn.innerText || '').toLowerCase().trim();
+  if (currentText.includes(`· ${targetLevel}`) || currentText.endsWith(targetLevel)) {
+    console.log(`[AI Brain Bridge] Model is already set to ${targetLevel}.`);
+    return true; // Already on target level, nothing to do
+  }
+
+  console.log(`[AI Brain Bridge] Switching model from "${currentText}" to Sonnet 5.5 ${targetLevel}...`);
+
+  // Step 1: Open model menu reactively
+  fullClick(btn);
+  const effortRow = await waitForCondition(() => findEffortRow(), 1500, 25);
+  if (!effortRow) {
+    console.log('[AI Brain Bridge] Effort row not found in menu.');
+    closeMenus();
+    return false;
+  }
+
+  // Step 2: Trigger submenu opening reactively
+  console.log('[AI Brain Bridge] Triggering Effort submenu...');
+  triggerSubmenu(effortRow);
+  pressKey(effortRow, 'ArrowRight', 'ArrowRight', 39);
+  const findBestEffortOption = () => {
+    const exact = findSubmenuOption(targetLevel);
+    if (exact) return { opt: exact, actualLevel: targetLevel };
+    if (targetLevel === 'max') {
+      for (const fallback of ['extra', 'high']) {
+        const fbOpt = findSubmenuOption(fallback);
+        if (fbOpt) return { opt: fbOpt, actualLevel: fallback };
+      }
+    }
+    return null;
+  };
+  let resolvedChoice = await waitForCondition(findBestEffortOption, 600, 25);
+  if (!resolvedChoice) {
+    fullClick(effortRow);
+    resolvedChoice = await waitForCondition(findBestEffortOption, 1000, 25);
+  }
+  const targetOption = resolvedChoice ? resolvedChoice.opt : null;
+  const effectiveLevel = resolvedChoice ? resolvedChoice.actualLevel : targetLevel;
+  if (effectiveLevel !== targetLevel) {
+    remoteTraceClaude(`Effort fallback applied: ${targetLevel} -> ${effectiveLevel}`);
+  }
+
+  // Step 3: Find and click target option immediately
+  if (targetOption) {
+    console.log(`[AI Brain Bridge] Selecting "${targetOption.innerText.trim()}"...`);
+    fullClick(targetOption);
+  } else {
+    console.log(`[AI Brain Bridge] Option for "${targetLevel}" not found.`);
+  }
+
+  // Step 4: Close menus
+  closeMenus();
+  await sleep(100);
+
+  // Verify
+  const afterBtn = findModelButton();
+  const afterText = afterBtn ? (afterBtn.innerText || '').toLowerCase() : '';
+  const success = afterText.includes(effectiveLevel) || (Boolean(targetOption) && afterText.length > 0);
+  console.log(`[AI Brain Bridge] Switch result: ${success ? 'SUCCESS' : 'PENDING'} (Button: "${afterText}")`);
+  if (!afterText.includes(effectiveLevel)) {
+    remoteTraceClaude(`Effort switch pending: target=${effectiveLevel} foundOpt=${Boolean(targetOption)} btn="${afterText}"`);
+  }
+  return success;
+}
+
+// Track ClaudeSwitch fetch-interceptor SSE events & local execution telemetry
+let sseGenerationActive = false;
+let sseStreamDoneAt = 0;
+let sseMessageLimit = null;
+let latestClaudeSseUsage = null;
+let latestClaudeSseUsageAt = 0;
+let latestClaudeChatTokens = 0;
+let detectedClaudeOrgId = null;
+let lastReportedClaudeQuotaAt = 0;
+const pendingClaudeSwitchRequests = new Map();
+const activeExecutionState = {
+  status: 'idle',
+  consultationId: null,
+  startedAt: 0,
+  lastProgressAt: 0
+};
+
+function parseUsagePctVal(w) {
+  if (!w || typeof w !== 'object') return null;
+  const raw = w.utilization ?? w.pct ?? w.percent;
+  if (typeof raw !== 'number' || Number.isNaN(raw)) return null;
+  const scaled = raw <= 1 ? raw * 100 : raw;
+  return Math.max(0, Math.min(100, Math.round(scaled * 100) / 100));
+}
+
+function parseUsageResetMsVal(w) {
+  if (!w || typeof w !== 'object') return null;
+  const r = w.resets_at ?? w.resetsAt ?? w.resetAt ?? w.resetMs;
+  if (r == null) return null;
+  if (typeof r === 'number') return r > 1e12 ? r : r * 1000;
+  const ts = Date.parse(String(r));
+  return Number.isNaN(ts) ? null : ts;
+}
+
+function estimateClaudeChatTokens() {
+  try {
+    if (typeof document === 'undefined' || !document.querySelectorAll) return 0;
+    const nodes = document.querySelectorAll('[data-testid="user-message"], [class*="font-user-message"], [class*="font-claude-message"]');
+    let chars = 0;
+    for (const n of nodes) {
+      chars += (n.innerText || '').length;
+    }
+    return chars > 0 ? Math.ceil(chars / 3.8) : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function buildClaudeQuotaPayload(summaryResp = null, sseUsage = null, chatTokens = 0) {
+  const inner = (sseUsage && sseUsage.message_limit && typeof sseUsage.message_limit === 'object')
+    ? sseUsage.message_limit
+    : (sseUsage && typeof sseUsage === 'object' ? sseUsage : {});
+  const windows = inner.windows || {};
+  const fiveHour = inner.five_hour || windows['5h'] || windows['5_hour'] || (typeof inner.utilization === 'number' ? inner : null);
+  const sevenDay = inner.seven_day || windows['7d'] || windows['7_day'] || null;
+
+  const sseSessionPct = parseUsagePctVal(fiveHour);
+  const sseWeeklyPct = parseUsagePctVal(sevenDay);
+  const sseSessionResetMs = parseUsageResetMsVal(fiveHour) ?? (inner.resetsAt ? parseUsageResetMsVal({ resetsAt: inner.resetsAt }) : null);
+  const sseWeeklyResetMs = parseUsageResetMsVal(sevenDay);
+
+  const rawAccounts = Array.isArray(summaryResp?.accounts) ? summaryResp.accounts : [];
+  const normalizedAccounts = rawAccounts.map((acc) => {
+    const isCurr = Boolean(acc?.isCurrent);
+    return {
+      id: acc?.id || acc?.label || null,
+      label: acc?.label || acc?.id || null,
+      sessionPct: (acc?.sessionPct == null && isCurr && sseSessionPct != null) ? sseSessionPct : (acc?.sessionPct ?? null),
+      weeklyPct: (acc?.weeklyPct == null && isCurr && sseWeeklyPct != null) ? sseWeeklyPct : (acc?.weeklyPct ?? null),
+      sessionResetMs: acc?.sessionResetMs ?? (isCurr ? sseSessionResetMs : null),
+      weeklyResetMs: acc?.weeklyResetMs ?? (isCurr ? sseWeeklyResetMs : null),
+      isCurrent: isCurr
+    };
+  });
+
+  const currAcc = normalizedAccounts.find(a => a.isCurrent) || normalizedAccounts[0] || null;
+  const sessionPct = sseSessionPct ?? currAcc?.sessionPct ?? null;
+  const weeklyPct = sseWeeklyPct ?? currAcc?.weeklyPct ?? null;
+  const totalTokens = Number(chatTokens) > 0 ? Number(chatTokens) : estimateClaudeChatTokens();
+
+  return {
+    sessionPct,
+    weeklyPct,
+    sessionResetMs: sseSessionResetMs ?? currAcc?.sessionResetMs ?? null,
+    weeklyResetMs: sseWeeklyResetMs ?? currAcc?.weeklyResetMs ?? null,
+    chatTotalTokens: totalTokens,
+    activeAccountLabel: summaryResp?.activeAccountLabel || currAcc?.label || null,
+    accounts: normalizedAccounts,
+    source: sseUsage ? 'sse+summary' : 'summary'
+  };
+}
+
+async function resolveClaudeOrgIdFallback() {
+  if (typeof document !== 'undefined' && typeof document.cookie === 'string') {
+    const match = document.cookie.match(/(?:^|;\s*)lastActiveOrg=([^;]+)/);
+    if (match && match[1]) {
+      detectedClaudeOrgId = decodeURIComponent(match[1]);
+      return detectedClaudeOrgId;
+    }
+  }
+  if (typeof window !== 'undefined' && window.__cc_last_org_id) {
+    detectedClaudeOrgId = String(window.__cc_last_org_id);
+    return detectedClaudeOrgId;
+  }
+  if (detectedClaudeOrgId) return detectedClaudeOrgId;
+  if (typeof fetch === 'function') {
+    try {
+      const res = await fetch('https://claude.ai/api/organizations', { credentials: 'include' });
+      if (res && res.ok) {
+        const orgs = await res.json();
+        const uuid = Array.isArray(orgs) && orgs[0] && orgs[0].uuid;
+        if (uuid) {
+          detectedClaudeOrgId = uuid;
+          return uuid;
+        }
+      }
+    } catch {}
+  }
+  return null;
+}
+
+async function fetchClaudeOrgUsageFallback() {
+  try {
+    if (typeof fetch !== 'function') return null;
+    const orgId = await resolveClaudeOrgIdFallback();
+    if (!orgId) return null;
+    const res = await fetch(`https://claude.ai/api/organizations/${orgId}/usage`, { credentials: 'include' });
+    if (!res || !res.ok) return null;
+    return await res.json();
+  } catch {
+    return null;
+  }
+}
+
+async function reportClaudeQuota(force = false) {
+  const now = Date.now();
+  if (!force && (now - lastReportedClaudeQuotaAt) < 30000) return null;
+  lastReportedClaudeQuotaAt = now;
+  try {
+    let summary = null;
+    try {
+      summary = await sendClaudeSwitchRequest('SUMMARY', 'quota_poll', 1800);
+    } catch {}
+    let usage = (latestClaudeSseUsage && (now - latestClaudeSseUsageAt) < 60000) ? latestClaudeSseUsage : null;
+    if (!usage) {
+      const currAcc = Array.isArray(summary?.accounts) ? summary.accounts.find(a => a.isCurrent) : null;
+      if (!currAcc || currAcc.sessionPct == null) {
+        usage = await fetchClaudeOrgUsageFallback();
+      }
+    }
+    const quota = buildClaudeQuotaPayload(summary, usage, latestClaudeChatTokens);
+    if (typeof chrome !== 'undefined' && chrome.runtime && typeof chrome.runtime.sendMessage === 'function') {
+      chrome.runtime.sendMessage({ type: 'REPORT_PROVIDER_QUOTA', provider: 'claude', quota }, () => {
+        void (chrome.runtime && chrome.runtime.lastError);
+      });
+    }
+    return quota;
+  } catch {
+    return null;
+  }
+}
+
+async function maybeRotateAccountBeforeConsultation(consultation) {
+  if (!consultation || !consultation.recommendAccountRotation) {
+    return { skipped: true };
+  }
+  remoteTraceClaude(`Preemptive low-quota rotation triggered (zone=${consultation.quotaZone || 'SCARCE'})...`);
+  const rot = await requestClaudeSwitchRotation('preemptive_low_quota');
+  remoteTraceClaude(`Preemptive rotation result: ${JSON.stringify(rot)}`);
+  return rot;
+}
+
+window.addEventListener('message', (event) => {
+  if (!event || event.source !== window) return;
+  const data = event.data;
+  if (!data || typeof data !== 'object') return;
+
+  if (data.source === 'cc-fetch-interceptor') {
+    if (data.payload && typeof data.payload.orgId === 'string') {
+      detectedClaudeOrgId = data.payload.orgId;
+    }
+    if (data.type === 'cc:org_detected') {
+      return;
+    } else if (data.type === 'cc:generation_start' || data.type === 'cc:stream_start') {
+      sseGenerationActive = true;
+      sseStreamDoneAt = 0;
+      activeExecutionState.lastProgressAt = Date.now();
+    } else if (data.type === 'cc:stream_delta' || data.type === 'cc:stream_chunk') {
+      sseGenerationActive = true;
+      activeExecutionState.lastProgressAt = Date.now();
+    } else if (data.type === 'cc:stream_done') {
+      sseGenerationActive = false;
+      sseStreamDoneAt = Date.now();
+      activeExecutionState.lastProgressAt = Date.now();
+      if (data.payload && typeof data.payload.totalTokens === 'number') {
+        latestClaudeChatTokens = data.payload.totalTokens;
+      }
+      reportClaudeQuota(true);
+    } else if (data.type === 'cc:message_limit') {
+      if (data.payload && typeof data.payload === 'object') {
+        latestClaudeSseUsage = data.payload;
+        latestClaudeSseUsageAt = Date.now();
+        reportClaudeQuota(true);
+      }
+      if (isSseMessageLimitExhausted(data.payload)) {
+        sseMessageLimit = data.payload || { message: 'Claude message limit reached' };
+        sseGenerationActive = false;
+      }
+    }
+    return;
+  }
+
+  if (data.source === 'claudeswitch' && data.type === 'TOKEN_UPDATE' && data.payload) {
+    if (typeof data.payload.totalTokens === 'number') {
+      latestClaudeChatTokens = data.payload.totalTokens;
+    }
+    return;
+  }
+
+  if (data.source === 'claudeswitch' && data.type === 'CS_BRAIN_RESPONSE' && data.requestId) {
+    const pending = pendingClaudeSwitchRequests.get(data.requestId);
+    if (pending) {
+      clearTimeout(pending.timer);
+      pendingClaudeSwitchRequests.delete(data.requestId);
+      pending.resolve(data.payload || { ok: false, error: 'empty_payload' });
+    }
+  }
+});
+
+function isSseMessageLimitExhausted(payload) {
+  if (!payload || typeof payload !== 'object') return false;
+  const inner = (payload.message_limit && typeof payload.message_limit === 'object') ? payload.message_limit : payload;
+  const status = String(inner.status || payload.status || '').toLowerCase();
+  const limitType = String(inner.type || '').toLowerCase();
+  if (status === 'within_limit' || limitType === 'within_limit') return false;
+  if (
+    status === 'exceeded' ||
+    status === 'blocked' ||
+    status === 'rate_limited' ||
+    limitType === 'exceeded' ||
+    limitType === 'limit_reached'
+  ) {
+    return true;
+  }
+  if (typeof inner.remaining === 'number' && inner.remaining <= 0) return true;
+  const utilVal = (w) => {
+    if (!w || typeof w !== 'object' || typeof w.utilization !== 'number') return 0;
+    return w.utilization > 1 ? w.utilization / 100 : w.utilization;
+  };
+  const windows = inner.windows || payload.windows;
+  const maxUtil = Math.max(
+    utilVal(inner),
+    utilVal(inner.five_hour || payload.five_hour),
+    utilVal(inner.seven_day || payload.seven_day),
+    utilVal(windows && (windows['5h'] || windows['5_hour'])),
+    utilVal(windows && (windows['7d'] || windows['7_day']))
+  );
+  return maxUtil >= 1;
+}
+
+function detectClaudeRateOrLengthError() {
+  if (sseMessageLimit) {
+    const resetAt = sseMessageLimit.resetsAt || sseMessageLimit.resetAt || null;
+    return {
+      rateLimited: true,
+      tooLong: false,
+      message: sseMessageLimit.message || 'Claude message limit reached (SSE)',
+      retryAfterMs: resetAt ? Math.max(60000, Number(resetAt) - Date.now()) : 180000
+    };
+  }
+
+  const bodyText = (document.body && document.body.innerText) ? document.body.innerText : '';
+  const lower = bodyText.toLowerCase();
+
+  const lengthTriggers = [
+    'message is too long',
+    'too long for free plan',
+    'exceeds the maximum length',
+    'prompt is too long',
+    'input is too long',
+    'exceeds message length'
+  ];
+  for (const trigger of lengthTriggers) {
+    if (lower.includes(trigger)) {
+      const match = bodyText.match(/([^\n.?!]*(?:too long|maximum length|message length)[^\n.?!]*)/i);
+      return {
+        rateLimited: false,
+        tooLong: true,
+        message: match ? match[1].trim() : 'Message is too long for current Claude plan'
+      };
+    }
+  }
+
+  const limitTriggers = [
+    "you've reached your free message limit",
+    'reached your free message limit',
+    'message limit until',
+    'resets at',
+    'usage limit reached',
+    'out of free messages',
+    'hit your limit'
+  ];
+  for (const trigger of limitTriggers) {
+    if (lower.includes(trigger)) {
+      const match = bodyText.match(/([^\n.?!]*(?:message limit|usage limit|resets at|out of free messages)[^\n.?!]*)/i);
+      return {
+        rateLimited: true,
+        tooLong: false,
+        message: match ? match[1].trim() : 'Claude message limit reached'
+      };
+    }
+  }
+
+  return null;
+}
+
+function remoteTraceClaude(msg) {
+  try {
+    console.log(`[AI Brain Bridge] [Claude] ${msg}`);
+    chrome.runtime.sendMessage({ type: 'LOG_TRACE', msg: `[Claude] ${msg}` }, () => {});
+  } catch {}
+}
+
+function requestClaudeSwitchRotation(reason = 'rate_limit', timeoutMs = 4000) {
+  return sendClaudeSwitchRequest('ROTATE', reason, timeoutMs);
+}
+
+function sendClaudeSwitchRequest(action, reason, timeoutMs = 4000) {
+  return new Promise((resolve) => {
+    const requestId = `cs_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    const timer = setTimeout(() => {
+      pendingClaudeSwitchRequests.delete(requestId);
+      resolve({ ok: false, switched: false, error: 'claudeswitch_timeout' });
+    }, timeoutMs);
+
+    pendingClaudeSwitchRequests.set(requestId, { resolve, timer });
+    try {
+      const targetOrigin = (window.location && window.location.origin) ? window.location.origin : 'https://claude.ai';
+      window.postMessage({
+        source: 'ai-brain',
+        type: 'CS_BRAIN_REQUEST',
+        requestId,
+        action,
+        reason
+      }, targetOrigin);
+    } catch (err) {
+      clearTimeout(timer);
+      pendingClaudeSwitchRequests.delete(requestId);
+      resolve({ ok: false, switched: false, error: err.message });
+    }
+  });
+}
+
+// Track trusted user input on personal tabs (timestamp only; zero prompt text inspected)
+let lastUserInputAt = 0;
+if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+  const noteUserActivity = (e) => {
+    if (!e || e.isTrusted !== true) return;
+    if (typeof activeExecutionState !== 'undefined' && activeExecutionState && activeExecutionState.status === 'running') return;
+    lastUserInputAt = Date.now();
+  };
+  for (const evt of ['keydown', 'input', 'paste', 'pointerdown']) {
+    document.addEventListener(evt, noteUserActivity, true);
+  }
+}
+
+async function attemptDeleteCurrentChatIfBk() {
+  try {
+    const currentPath = window.location.pathname;
+    if (!currentPath.includes('/chat/')) return false;
+
+    const baseEv = { bubbles: true, cancelable: true, composed: true, view: window };
+    let menuOpened = false;
+
+    // Strategy 1: Header "More options" menu (reliable even before sidebar row renders)
+    const headerMoreBtn = Array.from(document.querySelectorAll(
+      'header[data-testid="chat-header"] button[aria-label*="More options" i], button[aria-label^="More options" i], header[data-testid="chat-header"] button[aria-haspopup="menu"]'
+    )).find(isElementVisible);
+    if (headerMoreBtn) {
+      headerMoreBtn.focus();
+      pointerClick(headerMoreBtn);
+      await sleep(300);
+      menuOpened = !!(document.querySelector('[role="menu"][data-state="open"], [role="menu"]'));
+    }
+
+    // Strategy 2: Locate sidebar row and open context menu / dots menu
+    if (!menuOpened) {
+      const chatLink = document.querySelector(`a[href="${currentPath}"], a[href*="${currentPath}"]`);
+      if (chatLink) {
+        const row = chatLink.closest('li, div[role="button"], div[class*="row"], div') || chatLink;
+        const r = row.getBoundingClientRect();
+        row.dispatchEvent(new MouseEvent('contextmenu', {
+          ...baseEv,
+          button: 2,
+          buttons: 2,
+          clientX: Math.max(10, r.left + 16),
+          clientY: Math.max(10, r.top + r.height / 2)
+        }));
+        await sleep(300);
+        if (!document.querySelector('[role="menu"][data-state="open"], [role="menu"]')) {
+          const dotsBtn = row.querySelector('button[aria-haspopup="menu"], button[aria-label*="More" i], button[aria-label*="menu" i]');
+          if (dotsBtn) {
+            pointerClick(dotsBtn);
+            await sleep(300);
+          }
+        }
+      }
+    }
+
+    // Look for Delete item in open menu
+    const menuItems = Array.from(document.querySelectorAll('[role="menuitem"], [role="menuitemradio"], button, div[role="button"]'));
+    const deleteOpt = menuItems.find(el => {
+      const t = (el.innerText || '').trim().toLowerCase();
+      return t === 'delete' || t.startsWith('delete chat');
+    });
+
+    if (deleteOpt) {
+      pointerClick(deleteOpt);
+      await sleep(350);
+
+      // Confirm dialog if any
+      const confirmBtn = Array.from(document.querySelectorAll('[role="dialog"] button, [role="alertdialog"] button, .modal button')).find(b => {
+        const t = (b.innerText || '').trim().toLowerCase();
+        return t === 'delete' || t.includes('confirm');
+      });
+      if (confirmBtn) {
+        pointerClick(confirmBtn);
+        await sleep(300);
+      }
+      return true;
+    }
+  } catch {}
+  return false;
+}
+
+// Listen for execution orders, heartbeats & ping checks
+chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
+  if (request.type === 'PING') {
+    sendResponse({ alive: true, version: '2.2.0', url: window.location.href });
+    return true;
+  }
+
+  if (request.type === 'CLEANUP_EPHEMERAL') {
+    (async () => {
+      await attemptDeleteCurrentChatIfBk();
+      if (window.location.pathname !== '/new' || window.location.href.includes('incognito')) {
+        window.location.href = 'https://claude.ai/new';
+      }
+    })();
+    sendResponse({ ok: true });
+    return true;
+  }
+
+  if (request.type === 'GET_USER_ACTIVITY') {
+    const isAiBusyHere = activeExecutionState.status === 'running';
+    const stopBtnVisible = !!document.querySelector('button[aria-label*="Stop" i], button[data-testid*="stop" i], [data-is-streaming="true"]');
+    sendResponse({
+      ok: true,
+      provider: 'claude',
+      lastUserInputAt,
+      isGenerating: !isAiBusyHere && (sseGenerationActive || stopBtnVisible),
+      isAiBusyHere
+    });
+    return true;
+  }
+
+  if (request.type === 'CHECK_STATUS') {
+    for (const w of wakeWaiters) { try { w(); } catch {} }
+    sendResponse({
+      alive: true,
+      url: window.location.href,
+      status: activeExecutionState.status,
+      consultationId: activeExecutionState.consultationId,
+      startedAt: activeExecutionState.startedAt,
+      lastProgressAt: activeExecutionState.lastProgressAt,
+      sseGenerationActive,
+      sseStreamDoneAt
+    });
+    return true;
+  }
+
+  if (request.type === 'FORCE_SWITCH_MODEL') {
+    switchClaudeEffortLevel(request.effort || 'extra')
+      .then(res => sendResponse({ success: res }))
+      .catch(() => sendResponse({ success: false }));
+    return true;
+  }
+
+  if (request.type === 'EXECUTE_CONSULTATION') {
+    executeConsultation(request.consultation)
+      .then(result => sendResponse(result))
+      .catch(err => sendResponse({ error: err.message }));
+    return true;
+  }
+
+  if (request.type === 'ENSURE_GROUP') {
+    ensureChatInAntigravityGroup(request.groupName || 'Antigravity')
+      .then(res => sendResponse({ success: res }))
+      .catch(err => sendResponse({ success: false, error: err.message }));
+    return true;
+  }
+
+  if (request.type === 'COLLECT_QUOTA') {
+    reportClaudeQuota(true)
+      .then(quota => sendResponse({ ok: true, quota }))
+      .catch(err => sendResponse({ ok: false, error: err.message }));
+    return true;
+  }
+
+  if (request.type === 'MOUNT_HANDOFF_PILL') {
+    if (globalThis.__agHandoffUI && typeof globalThis.__agHandoffUI.ensureReverseHandoffWidgetMounted === 'function') {
+      globalThis.__agHandoffUI.ensureReverseHandoffWidgetMounted({
+        provider: 'claude',
+        extractTranscriptFn: extractClaudeConversationTranscript
+      });
+      sendResponse({ ok: true });
+    } else if (globalThis.__agHandoffUI && typeof globalThis.__agHandoffUI.mountReverseHandoffWidget === 'function') {
+      globalThis.__agHandoffUI.mountReverseHandoffWidget({
+        provider: 'claude',
+        extractTranscriptFn: extractClaudeConversationTranscript
+      });
+      sendResponse({ ok: true });
+    } else {
+      sendResponse({ ok: false, error: 'handoff UI not loaded' });
+    }
+    return true;
+  }
+
+  if (request.type === 'OPEN_HANDOFF_MODAL') {
+    if (globalThis.__agHandoffUI && typeof globalThis.__agHandoffUI.openReverseHandoffModal === 'function') {
+      globalThis.__agHandoffUI.openReverseHandoffModal('claude', extractClaudeConversationTranscript);
+      sendResponse({ ok: true });
+    } else {
+      sendResponse({ ok: false, error: 'handoff UI not loaded' });
+    }
+    return true;
+  }
+});
+
+/**
+ * Clicks the "+ New" chat button in the sidebar or navigates to /new
+ */
+async function clickNewChatButton() {
+  const selectors = [
+    'a[href="/new"]',
+    'button[aria-label*="new chat" i]',
+    'button[aria-label*="start new" i]',
+    'a[aria-label*="new chat" i]',
+    'div[role="button"][aria-label*="new chat" i]'
+  ];
+
+  for (const sel of selectors) {
+    const el = document.querySelector(sel);
+    if (el && isElementVisible(el)) {
+      console.log(`[AI Brain Bridge] Clicking "+ New" button via selector: ${sel}`);
+      fullClick(el);
+      await sleep(300);
+      return true;
+    }
+  }
+
+  // Fallback: search for elements containing "+ New" or "New"
+  const allClickables = Array.from(document.querySelectorAll('a, button, [role="button"]'));
+  const newBtn = allClickables.find(el => {
+    if (!isElementVisible(el)) return false;
+    const txt = (el.innerText || '').trim().toLowerCase();
+    return txt === '+ new' || txt === 'new' || txt === '+ new chat' || txt.startsWith('+ new\n');
+  });
+
+  if (newBtn) {
+    console.log('[AI Brain Bridge] Clicking "+ New" button via text match');
+    fullClick(newBtn);
+    await sleep(300);
+    return true;
+  }
+
+  // Fallback: direct navigation to /new if on a chat page
+  if (window.location.pathname.startsWith('/chat/')) {
+    console.log('[AI Brain Bridge] Navigating directly to /new');
+    window.location.href = 'https://claude.ai/new';
+    await sleep(1200);
+    return true;
+  }
+
+  return false;
+}
+
+function isSmokeTestConsultation(consultation = {}) {
+  if (!consultation || consultation.persist || consultation.sessionKey || consultation.taskId) return false;
+  const text = `${consultation.title || ''}\n${consultation.question || ''}`.trim();
+  return /^\s*(?:reply\s+with\s+)?(?:claude_ok|gemini_ok|ping|pong|smoke\s*test)\b/i.test(text);
+}
+
+function shouldGroupClaudeChat(consultation = {}) {
+  const explicitEphemeral = consultation.ephemeral ?? (consultation.contextSnapshot && consultation.contextSnapshot.ephemeral);
+  if (explicitEphemeral === true || isSmokeTestConsultation(consultation)) return false;
+  return true;
+}
+
+/**
+ * Main execution function
+ */
+async function executeConsultation(consultation) {
+  console.log('[AI Brain Bridge] Starting autonomous execution for:', consultation.id);
+  sseStreamDoneAt = 0;
+  sseMessageLimit = null;
+  sseGenerationActive = false;
+  activeExecutionState.status = 'running';
+  activeExecutionState.consultationId = consultation.id;
+  activeExecutionState.startedAt = Date.now();
+  activeExecutionState.lastProgressAt = Date.now();
+
+  if (document.body.innerText.includes('Sign in') && document.body.innerText.includes('Welcome to Claude')) {
+    activeExecutionState.status = 'idle';
+    return { error: 'Not logged into Claude. Please log in first.' };
+  }
+
+  const preErr = detectClaudeRateOrLengthError();
+  if (preErr && preErr.rateLimited) {
+    remoteTraceClaude(`Pre-check rate limit: ${preErr.message}; asking ClaudeSwitch to rotate...`);
+    const rot = await requestClaudeSwitchRotation(preErr.message);
+    remoteTraceClaude(`ClaudeSwitch rotation result: ${JSON.stringify(rot)}`);
+    activeExecutionState.status = 'idle';
+    if (rot && rot.switched) {
+      return { rotated: true, switchedTo: rot.label, rateLimited: true, message: preErr.message };
+    }
+    const retryAfterMs = (rot && rot.nextResetMs) ? Math.max(60000, rot.nextResetMs - Date.now()) : (preErr.retryAfterMs || 180000);
+    return { error: preErr.message, rateLimited: true, allAccountsExhausted: !!(rot && rot.reason === 'all_accounts_exhausted'), retryAfterMs, message: preErr.message };
+  }
+
+  const preRot = await maybeRotateAccountBeforeConsultation(consultation);
+  if (preRot && preRot.switched) {
+    activeExecutionState.status = 'idle';
+    return { rotated: true, switchedTo: preRot.label, preemptive: true, message: `Preemptively rotated ClaudeSwitch account to ${preRot.label}` };
+  }
+
+  // Step 1: Ensure fresh new chat by clicking "+ New" if in existing chat or requested, unless continueChat is specified
+  const isForceNew = consultation.forceNewChat || (consultation.contextSnapshot && consultation.contextSnapshot.forceNewChat);
+  const isContinue = consultation.continueChat || (consultation.contextSnapshot && consultation.contextSnapshot.continueChat);
+  const expectedContinueChatUrl = consultation.chatUrl || (consultation.contextSnapshot && consultation.contextSnapshot.chatUrl) || null;
+  const explicitEphemeral = consultation.ephemeral ?? (consultation.contextSnapshot && consultation.contextSnapshot.ephemeral);
+  const isSmoke = isSmokeTestConsultation(consultation);
+  const isEphemeral = Boolean(!isContinue && (explicitEphemeral === true || isSmoke));
+
+  // Wait for hydration before inspecting messages or clicking UI controls (prevents loading-tab send failures)
+  await waitForCondition(() => (!document.readyState || document.readyState === 'complete') && (findModelButton() || document.querySelector('div.ProseMirror[contenteditable="true"], textarea')), 3500, 80);
+
+  if (isContinue && expectedContinueChatUrl) {
+    const expectedId = parseClaudeChatId(expectedContinueChatUrl);
+    const currentId = parseClaudeChatId(window.location.href);
+    if (expectedId && currentId !== expectedId) {
+      remoteTraceClaude(`Thread continuity broken: expected chat ${expectedId} but landed on ${window.location.href}`);
+      activeExecutionState.status = 'idle';
+      return {
+        error: `thread_continuity_broken: expected chat ${expectedId}, loaded ${window.location.pathname}`,
+        deadThread: true,
+        errorClass: 'permanent'
+      };
+    }
+  }
+
+  const currentMsgs = getAssistantMessages();
+  if (!isContinue && (window.location.pathname.startsWith('/chat/') || isForceNew || currentMsgs.length > 0)) {
+    console.log('[AI Brain Bridge] Active chat detected. Starting fresh new chat...');
+    await clickNewChatButton();
+    await waitForCondition(() => !window.location.pathname.startsWith('/chat/') || getAssistantMessages().length === 0, 3000, 50);
+    await sleep(400);
+  }
+  if (isEphemeral && !isContinue) {
+    await enableClaudeIncognitoIfNeeded();
+  } else if (!isEphemeral) {
+    await disableClaudeIncognitoIfNeeded();
+  }
+
+  // Step 2: Automatically ensure required effort before sending
+  const targetLevel = (consultation.reasoningEffort || 'low').toLowerCase();
+  await switchClaudeEffortLevel(targetLevel);
+
+  const editor = await waitForElement([
+    'div.ProseMirror[contenteditable="true"]',
+    'fieldset div[contenteditable="true"]',
+    'div[contenteditable="true"]',
+    'div[data-testid="chat-input"]',
+    'div[aria-label*="prompt" i]',
+    'div[aria-label*="Claude" i]',
+    'div[role="textbox"]',
+    'p[data-placeholder]',
+    'textarea'
+  ], 15000);
+
+  if (!editor) {
+    activeExecutionState.status = 'idle';
+    return { error: 'Could not find Claude input editor.' };
+  }
+
+  const isRaw = consultation.rawPrompt || (consultation.contextSnapshot && consultation.contextSnapshot.rawPrompt);
+  let promptText = consultation.question;
+  if (!isRaw && consultation.title && !consultation.title.toLowerCase().startsWith('test')) {
+    if (!promptText.includes('<consultation') && !promptText.includes('<task>')) {
+      let contextBlock = '';
+      if (consultation.contextSnapshot) {
+        contextBlock = `\n<context_data>\n${JSON.stringify(consultation.contextSnapshot, null, 2)}\n</context_data>`;
+      }
+      promptText = `<consultation id="${consultation.id}" mode="analysis">
+
+<context>
+AI Brain Hybrid Pipeline (Effort: Sonnet 5.5 ${targetLevel.toUpperCase()})
+</context>${contextBlock}
+
+<task>
+Goal: ${consultation.title}
+Question: ${consultation.question}
+</task>
+
+<constraints>
+- Never guess missing facts or choices. You are completely free to ask questions via status NEED + <needs> (answered on this thread).
+- Answer directly and concisely without conversational fluff.
+</constraints>
+
+<output_contract>
+Reply with exactly one block, wrapped in a four-backtick xml fence:
+\`\`\`\`xml
+<result>
+  <status>DONE | NEED | CANNOT</status>
+  <summary>Direct concise deliverable</summary>
+  <needs>only if status is NEED (<need type="file" path="..."/> or <need type="user">question</need>)</needs>
+</result>
+\`\`\`\`
+</output_contract>
+
+</consultation>`;
+    }
+  }
+
+  const initialMessageCount = getAssistantMessages().length;
+
+  const sendRuntimeMsg = (msg) => new Promise((resolve) => {
+    try {
+      if (typeof chrome !== 'undefined' && chrome.runtime && typeof chrome.runtime.sendMessage === 'function') {
+        const timer = setTimeout(() => resolve({ ok: false, timeout: true }), 1500);
+        chrome.runtime.sendMessage(msg, (r) => {
+          clearTimeout(timer);
+          if (chrome.runtime.lastError) resolve({ ok: false });
+          else resolve(r || { ok: false });
+        });
+      } else {
+        resolve({ ok: false });
+      }
+    } catch {
+      resolve({ ok: false });
+    }
+  });
+
+  // Ensure worker tab is awake if in background before ProseMirror paste/send
+  if (typeof document !== 'undefined' && (!document.hasFocus || !document.hasFocus() || document.visibilityState !== 'visible')) {
+    await sendRuntimeMsg({ type: 'ACTIVATE_WORKER_TAB' });
+    await sleep(180);
+  }
+
+  await injectTextIntoEditor(editor, promptText);
+  await sleep(120);
+
+  const findEnabledSend = () => {
+    const scope = editor.closest?.('fieldset, form, div[class*="input"], div[class*="chat-input"]') || document;
+    const sels = [
+      'button[aria-label="Send message"]',
+      'button[aria-label="Send Message"]',
+      'button[data-testid*="send" i]:not([data-testid*="feedback" i])',
+      'button[aria-label*="Send" i]:not([aria-label*="feedback" i])',
+      'fieldset button[type="submit"]',
+      'form button[type="submit"]'
+    ];
+    for (const s of sels) {
+      const candidates = Array.from(scope.querySelectorAll(s)).concat(Array.from(document.querySelectorAll(s)));
+      const found = candidates.find(btn => btn && !btn.disabled && btn.getAttribute('aria-disabled') !== 'true' && isElementVisible(btn));
+      if (found) return found;
+    }
+    return null;
+  };
+
+  // Reactively wait for the Send button to become enabled in React state
+  let sendBtn = await waitForCondition(findEnabledSend, 3000, 50);
+
+  let sendClicked = false;
+  if (sendBtn) {
+    fullClick(sendBtn);
+    sendClicked = true;
+  } else {
+    sendClicked = await clickSendButton(editor);
+  }
+
+  const checkEditorCleared = () => {
+    const ed = document.querySelector('div.ProseMirror[contenteditable="true"], fieldset div[contenteditable="true"], textarea') || editor;
+    const txt = (ed?.innerText || ed?.value || '').replace(/[\u200B-\u200D\uFEFF]/g, '').trim();
+    return txt.length === 0 || getAssistantMessages().length > initialMessageCount || !!document.querySelector('button[aria-label*="Stop" i], button[data-testid*="stop" i]');
+  };
+
+  // Verify within 1.8s that editor cleared or generation started; otherwise recover via ACTIVATE_WORKER_TAB + MAIN-world paste/click
+  let editorCleared = await waitForCondition(checkEditorCleared, 1800, 80);
+
+  if (!editorCleared) {
+    remoteTraceClaude('Claude editor not cleared after isolated click; escalating to ACTIVATE_WORKER_TAB + MAIN-world send...');
+    await sendRuntimeMsg({ type: 'ACTIVATE_WORKER_TAB' });
+    await sleep(220);
+
+    const mainClick = await sendRuntimeMsg({ type: 'EXECUTE_MAIN_WORLD_ATTACH', text: '', mode: 'click_send' });
+    editorCleared = await waitForCondition(checkEditorCleared, 1200, 80);
+
+    if (!editorCleared) {
+      const mainPaste = await sendRuntimeMsg({ type: 'EXECUTE_MAIN_WORLD_ATTACH', text: promptText, mode: 'inline_paste' });
+      await sleep(250);
+      const mainClick2 = await sendRuntimeMsg({ type: 'EXECUTE_MAIN_WORLD_ATTACH', text: '', mode: 'click_send' });
+      editorCleared = await waitForCondition(checkEditorCleared, 1500, 80);
+      if (!editorCleared) {
+        editor.focus();
+        editor.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true }));
+        editor.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true }));
+        editorCleared = await waitForCondition(checkEditorCleared, 1000, 80);
+      }
+      if (!editorCleared) {
+        const curEd = document.querySelector('div.ProseMirror[contenteditable="true"], fieldset div[contenteditable="true"], textarea') || editor;
+        remoteTraceClaude(`Claude send fail diag: edLen=${(curEd?.innerText || curEd?.value || '').length} hasFocus=${document.hasFocus?.()} vis=${document.visibilityState} mainClick1=${JSON.stringify(mainClick)} mainPaste=${JSON.stringify(mainPaste)} mainClick2=${JSON.stringify(mainClick2)}`);
+        activeExecutionState.status = 'idle';
+        return { error: 'browser_send_failed: Claude prompt remained in editor after Send click' };
+      }
+    }
+  }
+
+  const timeoutMs = (targetLevel === 'high' || targetLevel === 'extra' || targetLevel === 'max') ? 240000 : 90000;
+  const baselineStreamDoneAt = sseStreamDoneAt;
+  const result = await waitForClaudeResponse(initialMessageCount, timeoutMs, baselineStreamDoneAt);
+  activeExecutionState.status = 'idle';
+
+  if (result && (result.rateLimited || result.tooLong)) {
+    remoteTraceClaude(`Limit/length detected (${result.message}); asking ClaudeSwitch to rotate...`);
+    const rot = await requestClaudeSwitchRotation(result.message);
+    remoteTraceClaude(`ClaudeSwitch rotation result: ${JSON.stringify(rot)}`);
+    if (rot && rot.switched) {
+      return { rotated: true, switchedTo: rot.label, rateLimited: true, message: result.message };
+    }
+    const retryAfterMs = (rot && rot.nextResetMs) ? Math.max(60000, rot.nextResetMs - Date.now()) : (result.retryAfterMs || 180000);
+    return {
+      error: result.message,
+      rateLimited: !!result.rateLimited,
+      tooLong: !!result.tooLong,
+      allAccountsExhausted: !!(rot && rot.reason === 'all_accounts_exhausted'),
+      retryAfterMs,
+      message: result.message
+    };
+  }
+
+  // Non-blocking, decoupled grouping: track BK chat ID and move via native sidebar "Move to group" -> "Antigravity"
+  if (result && result.success && !isEphemeral && !window.location.pathname.includes('/incognito')) {
+    try {
+      await waitForCondition(() => window.location.pathname.startsWith('/chat/'), 2500, 100);
+      await trackBkClaudeChat(result.chatUrl || window.location.href);
+      const grp = await Promise.race([
+        ensureChatInAntigravityGroup('Antigravity'),
+        sleep(10000).then(() => ({ success: false, groupPending: true, reason: 'group_timeout' }))
+      ]);
+      result.groupResult = grp;
+    } catch (e) {
+      console.warn('[AI Brain Bridge] Group sync warning:', e.message);
+      result.groupResult = { success: false, groupPending: true, reason: e.message };
+    }
+  }
+
+  return result;
+}
+
+async function enableClaudeIncognitoIfNeeded() {
+  try {
+    if (window.location.pathname.includes('/incognito') || window.location.search.includes('incognito')) return true;
+    const btn = Array.from(document.querySelectorAll(
+      'button[aria-label*="incognito" i], [data-testid*="incognito" i], a[href*="/incognito"], button'
+    )).find(el => {
+      if (!isElementVisible(el)) return false;
+      const aria = (el.getAttribute('aria-label') || '').toLowerCase();
+      const tid = (el.getAttribute('data-testid') || '').toLowerCase();
+      const txt = (el.innerText || '').trim().toLowerCase();
+      return aria.includes('incognito') || tid.includes('incognito') || txt === 'incognito';
+    });
+    if (!btn) return false;
+    if (btn.getAttribute('aria-pressed') === 'true') return true;
+    fullClick(btn);
+    await sleep(300);
+    remoteTraceClaude('Activated Claude Incognito chat (ephemeral one-off)');
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function disableClaudeIncognitoIfNeeded() {
+  try {
+    const btn = Array.from(document.querySelectorAll(
+      'button[aria-label*="incognito" i], [data-testid*="incognito" i], button'
+    )).find(el => {
+      if (!isElementVisible(el)) return false;
+      const aria = (el.getAttribute('aria-label') || '').toLowerCase();
+      const tid = (el.getAttribute('data-testid') || '').toLowerCase();
+      const txt = (el.innerText || '').trim().toLowerCase();
+      return aria.includes('incognito') || tid.includes('incognito') || txt === 'incognito';
+    });
+    if (btn && btn.getAttribute('aria-pressed') === 'true') {
+      fullClick(btn);
+      await sleep(300);
+      remoteTraceClaude('Disabled Claude Incognito mode for persistent project chat');
+      return true;
+    }
+    if (window.location.href.includes('incognito')) {
+      window.location.href = 'https://claude.ai/new';
+      await sleep(1200);
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+const BK_CLAUDE_TRACKED_CHATS_KEY = 'bkTrackedClaudeChats';
+
+function parseClaudeChatId(url = '') {
+  const m = String(url || '').match(/\/chat\/([a-zA-Z0-9_-]{4,})/);
+  return m ? m[1] : null;
+}
+
+function cleanupLegacyFakeAntigravityDrawer() {
+  try {
+    if (typeof document !== 'undefined') {
+      const staleDrawer = document.getElementById('ag-antigravity-group') || document.querySelector?.('#ag-antigravity-group');
+      if (staleDrawer && staleDrawer.parentNode) staleDrawer.parentNode.removeChild(staleDrawer);
+      const staleStyle = document.getElementById('ag-claude-hide-grouped-css') || document.querySelector?.('#ag-claude-hide-grouped-css');
+      if (staleStyle && staleStyle.parentNode) staleStyle.parentNode.removeChild(staleStyle);
+    }
+  } catch {}
+  try {
+    if (typeof chrome !== 'undefined' && chrome.storage?.local?.remove) {
+      chrome.storage.local.remove(['claudeAntigravityGroup', 'claudeAntigravityProjectUuid']);
+    }
+  } catch {}
+}
+
+function loadTrackedBkClaudeChats() {
+  return new Promise((resolve) => {
+    try {
+      chrome.storage.local.get([BK_CLAUDE_TRACKED_CHATS_KEY], (res) => {
+        const list = res && Array.isArray(res[BK_CLAUDE_TRACKED_CHATS_KEY]) ? res[BK_CLAUDE_TRACKED_CHATS_KEY] : [];
+        resolve(list);
+      });
+    } catch {
+      resolve([]);
+    }
+  });
+}
+
+async function trackBkClaudeChat(explicitUrl = '') {
+  const id = parseClaudeChatId(explicitUrl || (typeof window !== 'undefined' ? window.location.href : ''));
+  if (!id) return false;
+  const list = await loadTrackedBkClaudeChats();
+  const next = [{ id, path: `/chat/${id}`, addedAt: Date.now() }, ...list.filter(c => c && c.id !== id)].slice(0, 200);
+  await new Promise((resolve) => {
+    try { chrome.storage.local.set({ [BK_CLAUDE_TRACKED_CHATS_KEY]: next }, resolve); } catch { resolve(); }
+  });
+  return true;
+}
+
+cleanupLegacyFakeAntigravityDrawer();
+
+async function injectTextIntoEditor(editor, text) {
+  editor.focus();
+  await sleep(60);
+
+  // Select existing prose text without wiping attached file/chip elements outside text nodes
+  if ((editor.innerText || '').trim().length > 0) {
+    try { document.execCommand('selectAll', false, null); } catch {}
+  }
+
+  let injected = false;
+  try {
+    if (typeof DataTransfer !== 'undefined' && typeof ClipboardEvent !== 'undefined') {
+      const dt = new DataTransfer();
+      dt.setData('text/plain', text);
+      const pasteEvent = new ClipboardEvent('paste', {
+        bubbles: true,
+        cancelable: true,
+        clipboardData: dt
+      });
+      editor.dispatchEvent(pasteEvent);
+      await sleep(50);
+      if ((editor.innerText || '').trim().length >= Math.min(text.length, 16)) {
+        injected = true;
+      }
+    }
+  } catch {}
+
+  if (!injected) {
+    try {
+      injected = document.execCommand('insertText', false, text) && Boolean((editor.innerText || '').trim());
+    } catch {}
+  }
+
+  if (!injected || !(editor.innerText || '').trim()) {
+    const p = document.createElement('p');
+    p.textContent = text;
+    if (editor.replaceChildren) editor.replaceChildren(p);
+    else editor.textContent = text;
+    editor.dispatchEvent(new Event('input', { bubbles: true }));
+    editor.dispatchEvent(new Event('change', { bubbles: true }));
+    if (typeof InputEvent !== 'undefined') {
+      editor.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text }));
+    }
+  }
+}
+
+async function clickSendButton(editor) {
+  const container = editor.closest('fieldset, form, div[class*="input"], div[class*="chat-input"]') || document;
+  const selectors = [
+    'button[aria-label="Send Message"]',
+    'button[aria-label="Send message"]',
+    'button[data-testid*="send" i]:not([data-testid*="feedback" i])',
+    'button[aria-label*="Send" i]:not([aria-label*="feedback" i])',
+    'fieldset button[type="submit"]',
+    'form button[type="submit"]'
+  ];
+
+  for (const sel of selectors) {
+    const btn = container.querySelector(sel) || document.querySelector(sel);
+    if (btn && !btn.disabled && btn.getAttribute('aria-disabled') !== 'true' && isElementVisible(btn)) {
+      fullClick(btn);
+      return true;
+    }
+  }
+
+  editor.focus();
+  editor.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
+  editor.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
+  return true;
+}
+
+function cleanAssistantText(el) {
+  if (!el) return '';
+  const mdEls = Array.from(el.querySelectorAll('div.standard-markdown, div.font-claude-message, div[class*="markdown"]'));
+  const topLevelMd = mdEls.filter(m => !mdEls.some(other => other !== m && other.contains(m)));
+  let text = '';
+  if (topLevelMd.length > 0) {
+    const nonThinking = topLevelMd.filter(m => {
+      if (m.closest('[data-testid*="thinking" i], [class*="thinking" i], details')) return false;
+      const t = (m.innerText || '').trim();
+      if (/^(Searched the web|Pausing to |Thought for )/i.test(t) && topLevelMd.length > 1) return false;
+      return true;
+    });
+    const chosen = nonThinking.length > 0 ? nonThinking : [topLevelMd[topLevelMd.length - 1]];
+    text = chosen.map(m => m.innerText || '').join('\n\n');
+  } else {
+    text = el.innerText || '';
+  }
+  return text.replace(/[\uE000-\uF8FF]/g, '').replace(/\n\s*(just now|\d+[smhd] ago)\s*$/i, '').trim();
+}
+
+async function fetchLatestClaudeReplyFromApi() {
+  try {
+    if (typeof fetch !== 'function') return '';
+    const href = (typeof window !== 'undefined' && window.location && window.location.href) || '';
+    const m = href.match(/\/chat\/([0-9a-f-]+)/i);
+    if (!m) return '';
+    const convId = m[1];
+    let orgId = detectedClaudeOrgId;
+    if (!orgId) {
+      const orgRes = await fetch('/api/organizations', { credentials: 'include' });
+      if (!orgRes || !orgRes.ok) return '';
+      const orgs = await orgRes.json();
+      if (!Array.isArray(orgs) || orgs.length === 0) return '';
+      const chatOrg = orgs.find(o => Array.isArray(o?.capabilities) && o.capabilities.includes('chat')) || orgs[0];
+      orgId = chatOrg?.uuid;
+      if (orgId) detectedClaudeOrgId = orgId;
+    }
+    if (!orgId) return '';
+    const convRes = await fetch(
+      `/api/organizations/${orgId}/chat_conversations/${convId}?tree=True&rendering_mode=messages&render_all_tools=true`,
+      { credentials: 'include' }
+    );
+    if (!convRes || !convRes.ok) return '';
+    const conv = await convRes.json();
+    const msgs = Array.isArray(conv?.chat_messages) ? conv.chat_messages : [];
+    for (let i = msgs.length - 1; i >= 0; i--) {
+      const entry = msgs[i];
+      if (!entry || entry.sender !== 'assistant') continue;
+      if (typeof entry.text === 'string' && entry.text.trim()) return entry.text.trim();
+      if (Array.isArray(entry.content)) {
+        const parts = entry.content.filter(c => c && c.type === 'text' && typeof c.text === 'string').map(c => c.text.trim()).filter(Boolean);
+        if (parts.length > 0) return parts.join('\n\n');
+      }
+    }
+    return '';
+  } catch {
+    return '';
+  }
+}
+
+async function waitForClaudeResponse(initialCount, timeoutMs, baselineStreamDoneAt = 0) {
+  let lastActiveTime = Date.now();
+  let startTime = Date.now();
+  let lastText = '';
+  let stableCount = 0;
+  let hasStartedStreaming = false;
+  let diagLogged = false;
+  let apiFallbackTriedAt = 0;
+  const isHeavyReasoning = timeoutMs > 120000;
+
+  while (Date.now() - lastActiveTime < timeoutMs) {
+    await sleep(100);
+
+    const limitOrLength = detectClaudeRateOrLengthError();
+    if (limitOrLength) {
+      return {
+        rateLimited: limitOrLength.rateLimited,
+        tooLong: limitOrLength.tooLong,
+        message: limitOrLength.message,
+        retryAfterMs: limitOrLength.retryAfterMs
+      };
+    }
+
+    const stopBtn = document.querySelector('button[aria-label*="Stop" i], button[data-testid*="stop" i], [data-is-streaming="true"]');
+    if (stopBtn || sseGenerationActive) {
+      hasStartedStreaming = true;
+      lastActiveTime = Date.now();
+      activeExecutionState.lastProgressAt = lastActiveTime;
+    }
+
+    const messages = getAssistantMessages();
+    if (messages.length > initialCount) {
+      const latestMsg = messages[messages.length - 1];
+      const currentText = cleanAssistantText(latestMsg);
+
+      if (currentText.length > 0) {
+        hasStartedStreaming = true;
+      }
+
+      const isStillThinking = currentText.includes('\nrunning\n') || 
+                              currentText.endsWith('running') || 
+                              /\d+s\s+running/i.test(currentText) ||
+                              /^(Searching|Searched the web)\b/i.test(currentText);
+
+      if (isStillThinking || (currentText.length > lastText.length)) {
+        lastActiveTime = Date.now(); // Actively thinking or streaming
+        activeExecutionState.lastProgressAt = lastActiveTime;
+      }
+
+      const sseFinished = sseStreamDoneAt > baselineStreamDoneAt;
+      const hasSendButton = !!document.querySelector('button[aria-label*="Send" i], fieldset button:not([disabled])');
+
+      if (hasStartedStreaming && !stopBtn && !sseGenerationActive && !isStillThinking) {
+        if (currentText === lastText && currentText.length > 0) {
+          stableCount++;
+          const completionThreshold = sseFinished ? 1 : (isHeavyReasoning ? 5 : (hasSendButton ? 1 : 2));
+          if (stableCount >= completionThreshold) {
+            return {
+              success: true,
+              responseText: currentText,
+              chatUrl: window.location.href
+            };
+          }
+        } else {
+          stableCount = 0;
+          lastText = currentText;
+        }
+      } else {
+        lastText = currentText;
+      }
+    }
+    if (!diagLogged && Date.now() - startTime >= 12000) {
+      diagLogged = true;
+      const bodyTail = (document.body?.innerText || '').replace(/\s+/g, ' ').slice(-180);
+      remoteTraceClaude(`Wait diag@12s: msgs=${messages.length}/${initialCount} started=${hasStartedStreaming} stop=${!!stopBtn} sseActive=${sseGenerationActive} sseDone=${sseStreamDoneAt > baselineStreamDoneAt} lastLen=${lastText.length} url=${window.location.href} tail=${JSON.stringify(bodyTail)}`);
+    }
+
+    const sseFinishedNoDom = sseStreamDoneAt > baselineStreamDoneAt && !stopBtn && !sseGenerationActive && (messages.length <= initialCount || !lastText);
+    if (sseFinishedNoDom && Date.now() - apiFallbackTriedAt >= 1500) {
+      apiFallbackTriedAt = Date.now();
+      const apiText = await fetchLatestClaudeReplyFromApi();
+      if (apiText) {
+        return {
+          success: true,
+          responseText: apiText,
+          chatUrl: window.location.href
+        };
+      }
+    }
+  }
+
+  const messages = getAssistantMessages();
+  if (messages.length > initialCount) {
+    const text = cleanAssistantText(messages[messages.length - 1]);
+    const isThinking = text.includes('\nrunning\n') || text.endsWith('running') || /\d+s\s+running/i.test(text);
+    if (text.length > 0 && !isThinking) {
+      return { 
+        success: true, 
+        responseText: text,
+        chatUrl: window.location.href 
+      };
+    }
+  }
+
+  const finalTail = (document.body?.innerText || '').replace(/\s+/g, ' ').slice(-220);
+  remoteTraceClaude(`Claude wait timeout diag: msgs=${messages.length}/${initialCount} started=${hasStartedStreaming} lastLen=${lastText.length} url=${window.location.href} tail=${JSON.stringify(finalTail)}`);
+  return { error: 'Timeout waiting for Claude response' };
+}
+
+function getAssistantMessages() {
+  const selectors = [
+    '.font-claude-message',
+    '.font-claude-response',
+    '[class*="font-claude-response"]',
+    '[data-is-streaming]',
+    'div[data-message-author-role="assistant"]',
+    '[data-testid="assistant-message"]',
+    'div.standard-markdown'
+  ];
+
+  const isAssistantNode = (el) => {
+    if (!el || !el.closest) return true;
+    return !el.closest('[data-testid="user-message"], [class*="font-user-message"], form, fieldset, nav, header');
+  };
+
+  for (const sel of selectors) {
+    const elements = Array.from(document.querySelectorAll(sel)).filter(isAssistantNode);
+    if (elements.length > 0) return elements;
+  }
+
+  // Fallback for updated Claude DOM: non-user rendered turns or blocks with assistant action controls inside chat column / main
+  const container = document.querySelector('main#chat-column, [data-testid="chat-column"], [data-testid="primary-pane"], main, [role="main"]') || document.body;
+  if (container && typeof container.querySelectorAll === 'function') {
+    const turns = Array.from(container.querySelectorAll('[data-test-render-count]')).filter(el => {
+      if (!isAssistantNode(el)) return false;
+      if (el.querySelector && el.querySelector('[data-testid="user-message"], [class*="font-user-message"]')) return false;
+      const txt = (el.innerText || '').trim();
+      return txt.length > 0;
+    });
+    if (turns.length > 0) return turns;
+
+    const actionBtns = Array.from(container.querySelectorAll('button[aria-label*="Copy" i], button[aria-label*="Retry" i]'));
+    const fallbackBlocks = [];
+    for (const btn of actionBtns) {
+      let cur = btn.parentElement;
+      while (cur && cur !== container && cur.parentElement !== container) {
+        cur = cur.parentElement;
+      }
+      if (cur && isAssistantNode(cur) && !fallbackBlocks.includes(cur)) {
+        fallbackBlocks.push(cur);
+      }
+    }
+    if (fallbackBlocks.length > 0) return fallbackBlocks;
+  }
+
+  return Array.from(document.querySelectorAll('div[data-message-author-role="assistant"]')).filter(isAssistantNode);
+}
+
+function checkRateLimit() {
+  const err = detectClaudeRateOrLengthError();
+  return err ? err.message : null;
+}
+
+function waitForElement(selectors, timeoutMs = 5000) {
+  return new Promise((resolve) => {
+    const start = Date.now();
+    const interval = setInterval(() => {
+      for (const sel of selectors) {
+        const el = document.querySelector(sel);
+        if (el) {
+          clearInterval(interval);
+          resolve(el);
+          return;
+        }
+      }
+      if (Date.now() - start > timeoutMs) {
+        clearInterval(interval);
+        resolve(null);
+      }
+    }, 250);
+  });
+}
+
+function escapeHtml(str) {
+  return str.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+/**
+ * Simulates HTML5 Drag and Drop between two elements with complete data payloads
+ */
+function simulateDragAndDrop(sourceEl, targetEl, url, path) {
+  try {
+    const dataTransfer = new DataTransfer();
+    dataTransfer.effectAllowed = 'move';
+    dataTransfer.dropEffect = 'move';
+
+    const id = (path || '').split('/').pop() || '';
+    dataTransfer.setData('text/plain', path || url || '');
+    dataTransfer.setData('text/uri-list', url || '');
+    try {
+      dataTransfer.setData('application/json', JSON.stringify({ id, url, path }));
+    } catch {}
+
+    const sourceEvents = ['dragstart'];
+    for (const type of sourceEvents) {
+      sourceEl.dispatchEvent(new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer }));
+    }
+
+    const targetEvents = ['dragenter', 'dragover', 'drop'];
+    for (const type of targetEvents) {
+      targetEl.dispatchEvent(new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer }));
+    }
+
+    sourceEl.dispatchEvent(new DragEvent('dragend', { bubbles: true, cancelable: true, dataTransfer }));
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+
+function isElementVisible(el) {
+  if (!el) return false;
+  try {
+    if (el.style && (el.style.display === 'none' || el.style.visibility === 'hidden' || el.style.opacity === '0')) return false;
+    const rect = el.getBoundingClientRect();
+    if (rect.width === 0 && rect.height === 0) return false;
+    const style = window.getComputedStyle(el);
+    return style.display !== 'none' && style.visibility !== 'hidden' && style.opacity !== '0';
+  } catch {
+    return !!(el.offsetWidth || el.offsetHeight || (el.getClientRects && el.getClientRects().length));
+  }
+}
+
+function normalizeGroupName(s) {
+  return (s || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+}
+
+function isAntiGravityGroup(txt) {
+  const norm = normalizeGroupName(txt);
+  return norm === 'antigravity' || norm === 'antigravitygroup';
+}
+
+/**
+ * Finds the group / folder header element inside the Claude sidebar (never chat links or menus)
+ */
+function findGroupHeader(groupName = 'Antigravity') {
+  const normTarget = normalizeGroupName(groupName);
+  const scope = document.querySelector('nav, aside, [role="navigation"]') || document;
+
+  // 1. Direct check on [data-group-name]
+  const dataGroupEls = Array.from(scope.querySelectorAll('[data-group-name]')).filter(el => {
+    if (!isElementVisible(el)) return false;
+    if (el.closest?.('a[href*="/chat/"], [role="menu"], [role="dialog"], main')) return false;
+    const txt = normalizeGroupName(el.getAttribute('data-group-name') || el.innerText || '');
+    return txt === normTarget || txt.startsWith(normTarget);
+  });
+  if (dataGroupEls.length > 0) return dataGroupEls[0];
+
+  // 2. Scan for sidebar section header labels (typically SPAN.min-w-0 or header toggle)
+  const candidates = Array.from(scope.querySelectorAll('span, button, h2, h3, div, summary')).filter(el => {
+    if (!isElementVisible(el)) return false;
+    if (el.closest?.('a[href*="/chat/"], [role="menu"], [role="dialog"], main')) return false;
+    const rawTxt = (el.innerText || el.textContent || '').trim();
+    if (!rawTxt || rawTxt.length > 35) return false;
+    const clean = normalizeGroupName(rawTxt);
+    if (!clean.includes(normTarget) || clean.includes('aibrain')) return false;
+    if (el.querySelector?.('a[href*="/chat/"]')) return false;
+
+    const testId = el.getAttribute?.('data-testid') || '';
+    if (testId.includes('recents') || testId.includes('sidebar') || el.tagName === 'NAV') return false;
+
+    return clean === normTarget || clean.startsWith(normTarget);
+  });
+
+  candidates.sort((a, b) => (a.innerText || a.textContent || '').length - (b.innerText || b.textContent || '').length);
+  return candidates[0] || null;
+}
+
+/**
+ * Ensures the sidebar grouping filter is set to "Group by Custom"
+ */
+async function ensureSidebarGroupedByCustom(forceCheck = false) {
+  try {
+    const existingHeader = findGroupHeader('Antigravity');
+    if (existingHeader && !forceCheck) return true;
+
+    // Find the grouping/filter button (3 horizontal lines / sliders / filter icon next to sidebar header)
+    const navScope = document.querySelector('nav, aside, [role="navigation"]');
+    const navButtons = navScope
+      ? Array.from(navScope.querySelectorAll('button, [role="button"]'))
+      : [];
+    const globalFilterBtns = Array.from(document.querySelectorAll('button[aria-label*="sort" i], button[aria-label*="group" i], button[aria-label*="filter" i]'));
+    const filterBtn = [...navButtons, ...globalFilterBtns].find(b => {
+      if (!isElementVisible(b)) return false;
+      const t = (b.innerText || b.textContent || '').trim();
+      const label = (b.getAttribute?.('aria-label') || '').toLowerCase();
+      return t === '☰' || t === '≡' || label.includes('group') || label.includes('sort') || label.includes('filter');
+    });
+
+    if (filterBtn) {
+      pointerClick(filterBtn);
+      await sleep(220);
+      const findCustomOpt = () => Array.from(document.querySelectorAll('[role="menuitem"], [role="menuitemradio"], [role="option"], [data-radix-collection-item], button, div[role="button"]')).find(el => {
+        if (!isElementVisible(el)) return false;
+        const t = (el.innerText || el.textContent || '').trim().toLowerCase();
+        return t.includes('group by custom') || t === 'custom' || t.includes('custom group') || (t.includes('custom') && t.includes('group'));
+      });
+      let customItem = findCustomOpt();
+      if (!customItem && typeof filterBtn.click === 'function') {
+        filterBtn.click();
+        await sleep(220);
+        customItem = findCustomOpt();
+      }
+      if (customItem) {
+        pointerClick(customItem);
+        if (customItem.parentElement && typeof customItem.click === 'function') {
+          await sleep(60);
+          if (isElementVisible(customItem)) customItem.click();
+        }
+        await sleep(300);
+        return true;
+      }
+      closeMenus();
+    }
+  } catch {}
+  return false;
+}
+
+/**
+ * Checks if a chat URL is actually located inside a specific folder's DOM hierarchy (never across Ungrouped siblings)
+ */
+function isChatInFolder(headerEl, currentPath) {
+  if (!headerEl || !currentPath) return false;
+
+  let container = headerEl.parentElement;
+  while (container && container.tagName !== 'NAV' && !container.getAttribute?.('data-testid')?.includes('recents') && container !== document.body) {
+    const txt = (container.innerText || container.textContent || '').toLowerCase();
+    // Stop immediately if we walked up to a shared ancestor wrapping Ungrouped as well!
+    if (/\bungrouped\b/i.test(txt)) {
+      break;
+    }
+
+    const isFolderWrap = container.classList?.contains('folder') || container.classList?.contains('group') ||
+                         container.getAttribute?.('data-folder') || container.getAttribute?.('data-group');
+    if (isFolderWrap) {
+      return !!container.querySelector(`a[href*="${currentPath}"]`);
+    }
+
+    const hasSiblingGroupHeader = Array.from(container.children || []).filter(ch => {
+      const t = (ch.innerText || ch.textContent || '').trim();
+      return t && ch.querySelector?.('ul, a[href*="/chat/"]') && !isAntiGravityGroup(t);
+    }).length > 0;
+    if (hasSiblingGroupHeader) break;
+
+    if (container.querySelector(`a[href*="${currentPath}"]`)) {
+      return true;
+    }
+    container = container.parentElement;
+  }
+
+  const sibling = headerEl.closest?.('div, li, summary')?.nextElementSibling;
+  if (sibling && !sibling.getAttribute?.('data-testid')?.includes('recents')) {
+    const sibTxt = (sibling.innerText || sibling.textContent || '').toLowerCase();
+    if (!/\bungrouped\b/i.test(sibTxt) && sibling.querySelector?.(`a[href*="${currentPath}"]`)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+let activeGroupModalPromise = null;
+
+/**
+ * Automates the "New group" popup dialog:
+ * Locates input, types groupName with React _valueTracker bypass, waits for button enablement, and submits.
+ */
+async function fillAndSubmitNewGroupModal(groupName = 'Antigravity') {
+  if (activeGroupModalPromise) {
+    return await activeGroupModalPromise;
+  }
+
+  activeGroupModalPromise = (async () => {
+    console.log(`[AI Brain Bridge] fillAndSubmitNewGroupModal: Auto-filling group name "${groupName}"...`);
+    let dialog = null;
+    let nameInput = null;
+
+    const findGroupDialog = () => Array.from(document.querySelectorAll('[role="dialog"], [role="alertdialog"], div[class*="modal"], div[class*="popover"]')).find(el => {
+      if (!isElementVisible(el)) return false;
+      const t = (el.innerText || el.textContent || '').toLowerCase();
+      if (t.includes('new project') || t.includes('create project') || t.includes('delete chat')) return false;
+      if (t.includes('new group')) return true;
+      const inp = el.querySelector('input:not([type="file"]):not([type="hidden"]):not([type="checkbox"]):not([type="radio"])');
+      return !!(inp && /group/i.test(inp.getAttribute?.('placeholder') || '') && t.includes('group'));
+    });
+
+    for (let m = 0; m < 30; m++) {
+      dialog = findGroupDialog();
+
+      if (document.activeElement && document.activeElement.tagName === 'INPUT' && !document.activeElement.closest?.('nav') && dialog?.contains?.(document.activeElement)) {
+        nameInput = document.activeElement;
+      }
+
+      if (dialog && !nameInput) {
+        nameInput = Array.from(dialog.querySelectorAll('input')).find(i => !['file', 'hidden', 'checkbox', 'radio'].includes((i.getAttribute?.('type') || i.type || '').toLowerCase())) || null;
+      }
+
+      if (nameInput) break;
+      await sleep(80);
+    }
+
+    if (!nameInput) {
+      console.warn('[AI Brain Bridge] Could not find input in New Group modal');
+      return false;
+    }
+
+    if (nameInput.value !== groupName) {
+      nameInput.focus?.();
+      try {
+        nameInput.dispatchEvent(new FocusEvent('focus', { bubbles: true, composed: true }));
+        nameInput.dispatchEvent(new FocusEvent('focusin', { bubbles: true, composed: true }));
+      } catch {}
+      try { nameInput.select?.(); } catch {}
+      await sleep(40);
+
+      const prev = nameInput.value || '';
+      const proto = typeof window !== 'undefined' && window.HTMLInputElement?.prototype;
+      const nativeSetter = proto ? Object.getOwnPropertyDescriptor(proto, 'value')?.set : null;
+      if (nativeSetter) {
+        nativeSetter.call(nameInput, groupName);
+      } else {
+        nameInput.value = groupName;
+      }
+      try { nameInput.setAttribute?.('value', groupName); } catch {}
+
+      if (nameInput._valueTracker) {
+        nameInput._valueTracker.setValue(prev);
+      }
+
+      try { nameInput.dispatchEvent(new InputEvent('beforeinput', { bubbles: true, cancelable: true, composed: true, inputType: 'insertText', data: groupName })); } catch {}
+      try { nameInput.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, inputType: 'insertText', data: groupName })); } catch {}
+      try { nameInput.dispatchEvent(new Event('input', { bubbles: true, composed: true })); } catch {}
+      try { nameInput.dispatchEvent(new Event('change', { bubbles: true, composed: true })); } catch {}
+
+      if (nameInput.value !== groupName) {
+        try {
+          nameInput.select?.();
+          document.execCommand?.('selectAll', false, null);
+          document.execCommand?.('insertText', false, groupName);
+        } catch {}
+      }
+    }
+
+    console.log(`[AI Brain Bridge] Group input ready with value: "${nameInput.value}"`);
+    await sleep(80);
+
+    const isCreateBtn = (b) => {
+      if (!isElementVisible(b)) return false;
+      const t = (b.textContent || b.innerText || b.getAttribute?.('aria-label') || '').replace(/\s+/g, ' ').trim().toLowerCase();
+      return (t.includes('create group') || t === 'create') && !t.includes('cancel');
+    };
+
+    let createBtn = null;
+    for (let w = 0; w < 35; w++) {
+      const scope = findGroupDialog() || dialog || document;
+      createBtn = Array.from(scope.querySelectorAll('button, [role="button"], input[type="submit"]')).find(isCreateBtn);
+      if (createBtn && !createBtn.disabled && createBtn.getAttribute?.('aria-disabled') !== 'true') {
+        break;
+      }
+      await sleep(50);
+    }
+
+    const isDialogDismissed = () => !findGroupDialog();
+
+    const rungs = [
+      ['pointerClick', () => createBtn && pointerClick(createBtn)],
+      ['native click', () => createBtn && typeof createBtn.click === 'function' && createBtn.click()],
+      ['input Enter key', () => pressKey(nameInput, 'Enter', 'Enter', 13)],
+      ['form requestSubmit', () => {
+        const form = createBtn?.closest?.('form') || nameInput?.closest?.('form');
+        if (form?.requestSubmit) form.requestSubmit(createBtn && createBtn.type === 'submit' ? createBtn : undefined);
+      }]
+    ];
+
+    let createdOk = false;
+    for (const [label, runRung] of rungs) {
+      if (isDialogDismissed()) { createdOk = true; break; }
+      try {
+        console.log(`[AI Brain Bridge] Submitting New Group dialog via ${label}...`);
+        runRung();
+      } catch {}
+      await sleep(220);
+      if (isDialogDismissed()) {
+        createdOk = true;
+        break;
+      }
+    }
+
+    console.log(`[AI Brain Bridge] New Group modal completion status: ${createdOk ? 'DISMISSED/CREATED' : 'PENDING'}`);
+    return createdOk;
+  })();
+
+  try {
+    return await activeGroupModalPromise;
+  } finally {
+    activeGroupModalPromise = null;
+  }
+}
+
+// Auto-handle ONLY the Claude "New group" modal when BK initiated group creation (never unrelated Project modals)
+let isAutoHandlingModal = false;
+async function checkAndHandleGroupModal() {
+  if (isAutoHandlingModal || activeGroupModalPromise || !globalThis.__agCreatingClaudeGroup) return;
+  const dialog = Array.from(document.querySelectorAll('[role="dialog"], [role="alertdialog"], div[class*="modal"]')).find(el => {
+    if (!isElementVisible(el)) return false;
+    const t = (el.innerText || el.textContent || '').toLowerCase();
+    return t.includes('new group') && !t.includes('project');
+  });
+
+  if (!dialog) return;
+
+  const input = Array.from(dialog.querySelectorAll('input')).find(i => !['file', 'hidden', 'checkbox', 'radio'].includes((i.getAttribute?.('type') || i.type || '').toLowerCase())) || null;
+  if (input) {
+    isAutoHandlingModal = true;
+    try {
+      await fillAndSubmitNewGroupModal('Antigravity');
+    } catch (e) {
+      console.error('[AI Brain Bridge] Error handling group modal:', e);
+    } finally {
+      setTimeout(() => { isAutoHandlingModal = false; }, 600);
+    }
+  }
+}
+
+try {
+  if (typeof MutationObserver === 'function' && document.body) {
+    const groupModalObserver = new MutationObserver(() => { checkAndHandleGroupModal(); });
+    groupModalObserver.observe(document.body, { childList: true, subtree: true });
+    setInterval(checkAndHandleGroupModal, 300);
+  }
+} catch {}
+
+function findSidebarChatLink(targetPath) {
+  const navScope = document.querySelector('nav, aside, [role="navigation"]');
+  const link = (navScope && (navScope.querySelector(`a[href="${targetPath}"], a[href*="${targetPath}"]`)))
+    || document.querySelector(`a[href="${targetPath}"], a[href*="${targetPath}"]`);
+  return link || null;
+}
+
+function findRowForChatLink(chatLink) {
+  if (!chatLink) return null;
+  const li = chatLink.closest?.('li');
+  if (li && li.querySelectorAll?.('a[href*="/chat/"]').length === 1) {
+    return li;
+  }
+  let cur = chatLink.parentElement;
+  let best = li || chatLink.parentElement || chatLink;
+  while (cur && cur.tagName !== 'NAV' && cur.tagName !== 'UL' && cur.tagName !== 'BODY') {
+    const linkCount = cur.querySelectorAll ? cur.querySelectorAll('a[href*="/chat/"]').length : 0;
+    if (linkCount > 1) break;
+    if (cur.querySelector && cur.querySelector('button')) {
+      best = cur;
+      break;
+    }
+    best = cur;
+    cur = cur.parentElement;
+  }
+  return best;
+}
+
+function findDotsBtnInRow(row) {
+  if (!row || !row.querySelectorAll) return null;
+  const btns = Array.from(row.querySelectorAll('button'));
+  return btns.find(b => b.hasAttribute?.('aria-haspopup') || /more|menu|option|action/i.test(b.getAttribute?.('aria-label') || ''))
+    || btns.find(b => b.hasAttribute?.('data-cds-icon-only') || b.getAttribute?.('data-cds') === 'Button')
+    || btns.find(b => !b.querySelector?.('a') && isElementVisible(b))
+    || btns[0]
+    || null;
+}
+
+/**
+ * Ensures the current chat (and when creating the group fresh, all ungrouped tracked BK chats)
+ * is grouped inside Claude's native sidebar "Antigravity" group using pure "Move to group".
+ * NEVER uses Claude Projects API or "Add to project".
+ */
+async function ensureChatInAntigravityGroup(groupName = 'Antigravity', options = {}) {
+  const trace = [];
+  const log = (msg, data = null) => {
+    console.log(`[AI Brain Bridge] [Group] ${msg}`, data || '');
+    trace.push({ msg, data: data ? JSON.parse(JSON.stringify(data)) : null, ts: Date.now() });
+  };
+
+  cleanupLegacyFakeAntigravityDrawer();
+  log(`Starting group assignment check for: "${groupName}"`);
+  const currentPath = window.location.pathname;
+  log(`Current pathname: ${currentPath}`);
+
+  if (!currentPath.startsWith('/chat/')) {
+    log('Not on a chat URL. Aborting.');
+    return { success: false, reason: 'not_chat_url', trace };
+  }
+
+  let createdFreshGroup = false;
+
+  const findVisibleMenu = () => {
+    const menu = Array.from(document.querySelectorAll('[role="menu"][data-state="open"], [role="menu"]')).find(isElementVisible);
+    if (menu) return menu;
+    const item = Array.from(document.querySelectorAll('[role="menuitem"], [role="menuitemradio"], [data-radix-collection-item]')).find(isElementVisible);
+    return item ? (item.closest?.('[role="menu"]') || item.parentElement || item) : null;
+  };
+
+  async function performMoveToGroup(targetPath, attemptCount = 1) {
+    log(`performMoveToGroup attempt ${attemptCount} for ${targetPath}`);
+    const quarantineEvents = ['pointermove', 'pointerdown', 'pointerup', 'mousedown', 'mouseup'];
+    const swallowTrustedMouse = (e) => { if (e && e.isTrusted) e.stopImmediatePropagation(); };
+
+    try {
+      quarantineEvents.forEach(t => window.addEventListener(t, swallowTrustedMouse, true));
+      const baseEv = { bubbles: true, cancelable: true, composed: true, view: window };
+
+      const waitBudgetMs = targetPath === currentPath ? 3500 : 600;
+      const chatLink = await waitForCondition(() => findSidebarChatLink(targetPath), waitBudgetMs, 150);
+      if (!chatLink) {
+        log(`Sidebar link not found for ${targetPath}`);
+        return { success: false, reason: 'sidebar_chat_link_not_found' };
+      }
+
+      chatLink.scrollIntoView?.({ block: 'nearest', behavior: 'instant' });
+      const row = findRowForChatLink(chatLink);
+      log('Found sidebar row', { tag: row?.tagName, text: (chatLink.innerText || chatLink.textContent || '').trim().slice(0, 40) });
+
+      row?.dispatchEvent?.(new MouseEvent('mouseover', { bubbles: true }));
+      row?.dispatchEvent?.(new MouseEvent('mouseenter', { bubbles: true }));
+      row?.dispatchEvent?.(new PointerEvent('pointerover', { ...baseEv, pointerId: 1, pointerType: 'mouse', isPrimary: true }));
+      await sleep(100);
+
+      const dotsBtn = findDotsBtnInRow(row);
+      let openMenu = null;
+
+      if (dotsBtn) {
+        log('Found sidebar row menu button, activating...');
+        pointerClick(dotsBtn);
+        openMenu = await waitForCondition(findVisibleMenu, 450, 50);
+        if (!openMenu && typeof dotsBtn.click === 'function') {
+          dotsBtn.click();
+          openMenu = await waitForCondition(findVisibleMenu, 350, 50);
+        }
+        if (!openMenu) {
+          pressKey(dotsBtn, 'Enter', 'Enter', 13);
+          openMenu = await waitForCondition(findVisibleMenu, 350, 50);
+        }
+      }
+
+      if (!openMenu && row) {
+        const r = row.getBoundingClientRect ? row.getBoundingClientRect() : { left: 10, top: 10, height: 24 };
+        row.dispatchEvent(new MouseEvent('contextmenu', {
+          ...baseEv,
+          button: 2,
+          buttons: 2,
+          clientX: Math.max(10, r.left + 16),
+          clientY: Math.max(10, r.top + r.height / 2)
+        }));
+        openMenu = await waitForCondition(findVisibleMenu, 350, 50);
+      }
+
+      // Strictly match ONLY "Move to group" (NEVER "Add to project"!)
+      const menuItems = Array.from(document.querySelectorAll('[role="menuitem"], [role="menuitemradio"], [data-radix-collection-item], button, div[role="button"]')).filter(el => {
+        if (!isElementVisible(el) || el.closest?.('nav') || el.closest?.('main')) return false;
+        return true;
+      });
+
+      const moveOpt = menuItems.find(el => {
+        const t = (el.innerText || el.textContent || '').trim().toLowerCase();
+        return (t.startsWith('move to group') || t === 'move to group' || t.includes('move to group')) && !t.includes('project');
+      });
+
+      if (!moveOpt) {
+        log('Could not find "Move to group" menu item (refusing Add to project fallback)');
+        closeMenus();
+        return { success: false, reason: 'move_to_group_not_found' };
+      }
+
+      log(`Found "Move to group": "${(moveOpt.innerText || moveOpt.textContent || '').trim()}". Triggering submenu...`);
+      moveOpt.focus?.();
+      triggerSubmenu(moveOpt);
+      pressKey(moveOpt, 'ArrowRight', 'ArrowRight', 39);
+      await sleep(100);
+
+      let antigravityItem = null;
+      let newGroupItem = null;
+      const controlsId = moveOpt.getAttribute?.('aria-controls');
+
+      for (let w = 0; w < 10; w++) {
+        let externalItems = [];
+        if (controlsId) {
+          const subMenuEl = document.getElementById(controlsId);
+          if (subMenuEl && isElementVisible(subMenuEl)) {
+            externalItems = Array.from(subMenuEl.querySelectorAll('[role="menuitem"], [role="menuitemradio"], [role="option"], [data-radix-collection-item], button, div[role="button"]'));
+          }
+        }
+        if (externalItems.length === 0) {
+          const parentMenu = moveOpt.closest?.('[role="menu"]');
+          externalItems = Array.from(document.querySelectorAll('[data-radix-popper-content-wrapper] [role="menuitem"], [role="menu"] [role="menuitem"], [role="menuitem"], [role="menuitemradio"], [role="option"], [data-radix-collection-item]')).filter(el => {
+            if (el === moveOpt || !isElementVisible(el) || el.closest?.('nav') || el.closest?.('main')) return false;
+            const elMenu = el.closest?.('[role="menu"]');
+            if (parentMenu && elMenu && elMenu === parentMenu) return false;
+            const t = (el.innerText || el.textContent || '').trim().toLowerCase();
+            return !['pin', 'star', 'favorite', 'rename', 'add to project', 'move to project', 'move to group', 'delete', 'more options'].some(p => t.startsWith(p));
+          });
+        }
+
+        antigravityItem = externalItems.find(el => {
+          const txt = el.innerText || el.textContent || '';
+          if (/new\s+group|create\s+group/i.test(txt)) return false;
+          return isAntiGravityGroup(txt) || (groupName !== 'Antigravity' && txt.trim().toLowerCase() === groupName.toLowerCase());
+        });
+        newGroupItem = externalItems.find(el => /new\s+group|create\s+group/i.test(el.innerText || el.textContent || ''));
+
+        if (antigravityItem || newGroupItem) break;
+
+        if (w === 1) {
+          pointerClick(moveOpt);
+          if (typeof moveOpt.click === 'function') moveOpt.click();
+        }
+        await sleep(90);
+      }
+
+      if (antigravityItem) {
+        const clickTarget = antigravityItem.closest?.('[role="menuitem"], [role="menuitemradio"], [role="option"], [role="button"], button') || antigravityItem;
+        const alreadyChecked = clickTarget.getAttribute?.('aria-checked') === 'true'
+          || clickTarget.getAttribute?.('data-state') === 'checked'
+          || clickTarget.getAttribute?.('aria-selected') === 'true'
+          || antigravityItem.getAttribute?.('aria-checked') === 'true'
+          || !!(clickTarget.querySelector?.('[data-state="checked"], input:checked'));
+        if (alreadyChecked) {
+          log(`"${groupName}" is already checked in submenu; keeping membership.`);
+          closeMenus();
+          await ensureSidebarGroupedByCustom();
+          return { success: true, alreadyInGroup: true, method: 'submenu_already_checked', groupName };
+        }
+
+        log(`Activating existing "${groupName}" item...`);
+        const isStillOpenMenuItem = (el) => {
+          if (!el || !isElementVisible(el)) return false;
+          let cur = el;
+          let attached = false;
+          while (cur) {
+            if (cur === document.body || cur.tagName === 'BODY') { attached = true; break; }
+            cur = cur.parentElement;
+          }
+          if (!attached) return false;
+          const m = el.closest?.('[role="menu"]');
+          if (m && m.getAttribute?.('data-state') === 'closed') return false;
+          return true;
+        };
+        pointerClick(clickTarget);
+        await sleep(220);
+        if (isStillOpenMenuItem(clickTarget)) {
+          if (typeof clickTarget.click === 'function') clickTarget.click();
+          await sleep(150);
+          if (isStillOpenMenuItem(clickTarget)) {
+            pressKey(clickTarget, 'Enter', 'Enter', 13);
+          }
+        }
+        await sleep(300);
+        await ensureSidebarGroupedByCustom();
+        const hdrCheck = findGroupHeader(groupName);
+        const verifiedInFolder = !!(hdrCheck && isChatInFolder(hdrCheck, targetPath));
+        log(`Post-click sidebar folder verification: ${verifiedInFolder}`);
+        return { success: true, method: 'existing_group_clicked', verifiedInFolder, groupName };
+      }
+
+      if (newGroupItem) {
+        log(`Group "${groupName}" missing; clicking "${(newGroupItem.innerText || newGroupItem.textContent || '').trim()}" to create it...`);
+        const targetBtn = newGroupItem.closest?.('[role="menuitem"], [role="button"], button') || newGroupItem;
+        globalThis.__agCreatingClaudeGroup = true;
+        let createdOk = false;
+        try {
+          pointerClick(targetBtn);
+          await sleep(140);
+          const hasDialogYet = Array.from(document.querySelectorAll('[role="dialog"], [role="alertdialog"]')).some(isElementVisible);
+          if (!hasDialogYet && typeof targetBtn.click === 'function') {
+            targetBtn.click();
+            await sleep(140);
+          }
+          createdOk = await fillAndSubmitNewGroupModal(groupName);
+        } finally {
+          globalThis.__agCreatingClaudeGroup = false;
+        }
+
+        createdFreshGroup = createdOk || createdFreshGroup;
+        await ensureSidebarGroupedByCustom(true);
+        await sleep(300);
+
+        const hdrAfterCreate = findGroupHeader(groupName);
+        const alreadyMovedAfterCreate = hdrAfterCreate && isChatInFolder(hdrAfterCreate, targetPath);
+        if (!alreadyMovedAfterCreate && createdOk && attemptCount === 1) {
+          const appendRes = await performMoveToGroup(targetPath, 2);
+          return {
+            success: !!(appendRes && appendRes.success),
+            method: appendRes?.success ? 'new_group_created_and_appended' : 'new_group_created',
+            appendResult: appendRes,
+            groupName
+          };
+        }
+
+        return { success: createdOk, method: alreadyMovedAfterCreate ? 'new_group_created_and_appended' : 'new_group_created', groupName };
+      }
+
+      closeMenus();
+      return { success: false, reason: 'submenu_options_exhausted' };
+    } finally {
+      quarantineEvents.forEach(t => window.removeEventListener(t, swallowTrustedMouse, true));
+    }
+  }
+
+  async function appendUngroupedTrackedBkChats(primaryPath, maxToAppend = 15) {
+    let appendedCount = 0;
+    try {
+      const tracked = await loadTrackedBkClaudeChats();
+      const extraPaths = Array.isArray(options.additionalChatPaths)
+        ? options.additionalChatPaths.map(p => (p.startsWith('/chat/') ? p : `/chat/${parseClaudeChatId(p) || p}`))
+        : [];
+      const allPaths = Array.from(new Set([...extraPaths, ...tracked.map(c => c?.path || (c?.id ? `/chat/${c.id}` : null)).filter(Boolean)]));
+      const hdr = findGroupHeader(groupName);
+
+      for (const p of allPaths) {
+        if (!p || p === primaryPath) continue;
+        if (appendedCount >= maxToAppend) break;
+        const link = findSidebarChatLink(p);
+        if (!link) continue;
+        if (hdr && isChatInFolder(hdr, p)) continue;
+        await sleep(220);
+        const mv = await performMoveToGroup(p, 2);
+        if (mv && mv.success) appendedCount++;
+      }
+    } catch {}
+    return appendedCount;
+  }
+
+  // Check if chat is ALREADY inside the Antigravity group folder in DOM
+  let headerEl = findGroupHeader(groupName);
+  log('findGroupHeader result:', headerEl ? {
+    tag: headerEl.tagName,
+    className: headerEl.className,
+    text: (headerEl.innerText || headerEl.textContent || '').slice(0, 50)
+  } : 'NULL');
+
+  if (headerEl && isChatInFolder(headerEl, currentPath)) {
+    log(`Chat ${currentPath} is already inside group "${groupName}".`);
+    const appendedCount = await appendUngroupedTrackedBkChats(currentPath, options.appendAllTracked ? 15 : 5);
+    return { success: true, alreadyInGroup: true, appendedCount, trace };
+  }
+
+  const result = await performMoveToGroup(currentPath, 1);
+  if (result.success) {
+    const maxExtra = (createdFreshGroup || options.appendAllTracked) ? 15 : 5;
+    const appendedCount = await appendUngroupedTrackedBkChats(currentPath, maxExtra);
+    return { ...result, appendedCount, trace };
+  }
+
+  // Drag-and-Drop fallback ONLY if sidebar "Antigravity" header is visible
+  headerEl = findGroupHeader(groupName);
+  const chatLink = findSidebarChatLink(currentPath);
+  if (chatLink && headerEl) {
+    const row = findRowForChatLink(chatLink) || chatLink;
+    const target = headerEl.closest?.('div[class*="folder"], div[class*="group"], li') || headerEl;
+    simulateDragAndDrop(row, target, window.location.href, currentPath);
+    simulateDragAndDrop(chatLink, target, window.location.href, currentPath);
+    await sleep(350);
+
+    if (isChatInFolder(headerEl, currentPath)) {
+      log(`Drag-and-drop succeeded! Chat confirmed inside "${groupName}".`);
+      const appendedCount = await appendUngroupedTrackedBkChats(currentPath, 5);
+      return { success: true, method: 'drag_and_drop', appendedCount, trace };
+    }
+  }
+
+  log('Sidebar grouping failed cleanly without Project API or header fallbacks.');
+  return { success: false, groupPending: true, reason: result.reason || 'strategies_exhausted', trace };
+}
+
+function extractClaudeConversationTranscript() {
+  const userNodes = Array.from(document.querySelectorAll('[data-testid="user-message"], [class*="font-user-message"]'))
+    .filter(el => !el.closest || !el.closest('form, fieldset, nav'));
+  const assistantNodes = getAssistantMessages();
+
+  const combined = [
+    ...userNodes.map(node => ({ role: 'user', node, text: (node.innerText || '').trim() })),
+    ...assistantNodes.map(node => ({ role: 'assistant', node, text: (node.innerText || '').trim() }))
+  ];
+  const transcript = globalThis.__agHandoffUI
+    ? globalThis.__agHandoffUI.buildOrderedTranscript(combined)
+    : combined.map(({ role, text }) => ({ role, text })).filter(t => t.text.length > 0);
+
+  return {
+    provider: 'claude',
+    chatUrl: (window.location && window.location.href) || '',
+    isIncognito: /incognito/i.test((window.location && window.location.href) || ''),
+    transcript
+  };
+}
+
+if (typeof document !== 'undefined' && globalThis.__agHandoffUI) {
+  if (typeof globalThis.__agHandoffUI.ensureReverseHandoffWidgetMounted === 'function') {
+    globalThis.__agHandoffUI.ensureReverseHandoffWidgetMounted({
+      provider: 'claude',
+      extractTranscriptFn: extractClaudeConversationTranscript
+    });
+  } else if (document.body && typeof document.body.appendChild === 'function') {
+    setTimeout(() => {
+      globalThis.__agHandoffUI.mountReverseHandoffWidget({
+        provider: 'claude',
+        extractTranscriptFn: extractClaudeConversationTranscript
+      });
+    }, 800);
+  }
+}
+
+if (typeof document !== 'undefined' && typeof chrome !== 'undefined' && chrome.runtime && typeof chrome.runtime.sendMessage === 'function') {
+  setTimeout(() => reportClaudeQuota(true), 2500);
+  setInterval(() => reportClaudeQuota(false), 45000);
+}

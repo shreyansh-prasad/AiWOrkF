@@ -1,0 +1,1227 @@
+// AI Brain — Autonomous Dual-Provider Bridge Background Service Worker
+const BRAIN_API_BASE = 'http://127.0.0.1:4100';
+var lanes = {
+  claude: { busy: false, cooldownUntil: 0, activeConsultId: null },
+  gemini: { busy: false, cooldownUntil: 0, activeConsultId: null }
+};
+let pollingInterval = null;
+let autoEnabled = true;
+let userModelPreference = 'auto';
+let isolateTabs = true;
+let pauseWhenUserActive = true;
+let workerWindowId = null;
+var workerTabIds = { claude: null, gemini: null };
+const attemptCounts = new Map();
+
+function saveWorkerState() {
+  try {
+    chrome.storage.local.set({ workerWindowId, workerTabIds, isolateTabs, pauseWhenUserActive });
+  } catch {}
+}
+
+if (chrome.tabs && chrome.tabs.onRemoved && typeof chrome.tabs.onRemoved.addListener === 'function') {
+  chrome.tabs.onRemoved.addListener((tabId) => {
+    let dirty = false;
+    for (const p of ['claude', 'gemini']) {
+      if (workerTabIds[p] === tabId) {
+        workerTabIds[p] = null;
+        dirty = true;
+      }
+    }
+    if (dirty) saveWorkerState();
+  });
+}
+
+if (chrome.windows && chrome.windows.onRemoved && typeof chrome.windows.onRemoved.addListener === 'function') {
+  chrome.windows.onRemoved.addListener((winId) => {
+    if (workerWindowId === winId) {
+      workerWindowId = null;
+      workerTabIds = { claude: null, gemini: null };
+      saveWorkerState();
+    }
+  });
+}
+
+function normalizeProvider(p) {
+  return String(p || 'claude').toLowerCase() === 'gemini' ? 'gemini' : 'claude';
+}
+
+function isSmokeTestConsultation(consultation = {}) {
+  if (!consultation || consultation.persist || consultation.sessionKey || consultation.taskId) return false;
+  const text = `${consultation.title || ''}\n${consultation.question || ''}`.trim();
+  return /^\s*(?:reply\s+with\s+)?(?:claude_ok|gemini_ok|ping|pong|smoke\s*test)\b/i.test(text);
+}
+
+function isLaneReady(provider) {
+  const norm = normalizeProvider(provider);
+  const lane = lanes[norm];
+  if (!lane || lane.busy) return false;
+  if (lane.cooldownUntil && Date.now() < lane.cooldownUntil) return false;
+  if (lane.cooldownUntil && Date.now() >= lane.cooldownUntil) {
+    lane.cooldownUntil = 0;
+  }
+  return true;
+}
+
+function markLaneCooldown(provider, durationMs = 60000) {
+  const norm = normalizeProvider(provider);
+  const lane = lanes[norm];
+  if (lane) {
+    lane.cooldownUntil = Date.now() + Math.max(5000, Number(durationMs) || 60000);
+  }
+  updateGlobalBadge();
+}
+
+function anyLaneBusy() {
+  return lanes.claude.busy || lanes.gemini.busy;
+}
+
+function updateGlobalBadge() {
+  if (!autoEnabled) {
+    updateBadge('OFF', '#6b7280');
+    return;
+  }
+  if (anyLaneBusy()) {
+    updateBadge('BUSY', '#f59e0b');
+    return;
+  }
+  updateModelBadge(userModelPreference);
+}
+
+console.log('[AI Brain Bridge] Background service worker initialized.');
+
+function remoteBgTrace(msg) {
+  try {
+    console.log(`[AI Brain Bridge] ${msg}`);
+    fetch(`${BRAIN_API_BASE}/api/log`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ msg: `[BG] ${msg}` })
+    }).catch(() => {});
+  } catch {}
+}
+
+function sendTabMessageSafe(tabId, msg, timeoutMs = 2000) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (!settled) { settled = true; resolve(null); }
+    }, timeoutMs);
+    try {
+      chrome.tabs.sendMessage(tabId, msg, (res) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (chrome.runtime.lastError) return resolve(null);
+        resolve(res || null);
+      });
+    } catch {
+      if (!settled) { settled = true; clearTimeout(timer); resolve(null); }
+    }
+  });
+}
+
+// Safe HTTP helper: NEVER throws uncaught errors
+async function safeFetchJson(url, options = {}) {
+  try {
+    const res = await fetch(url, options);
+    if (!res || !res.ok) return null;
+    return await res.json();
+  } catch (err) {
+    return null;
+  }
+}
+
+// Update model badge text on extension icon
+function updateModelBadge(pref) {
+  const badgeMap = {
+    'auto': { text: 'AUTO', color: '#10b981' },
+    'extra': { text: 'EXT', color: '#10b981' },
+    'high': { text: 'HI', color: '#06b6d4' },
+    'medium': { text: 'MED', color: '#3b82f6' },
+    'low': { text: 'LOW', color: '#f59e0b' },
+    'max': { text: 'MAX', color: '#ef4444' }
+  };
+  const b = badgeMap[pref] || badgeMap['auto'];
+  updateBadge(b.text, b.color);
+}
+
+// Update extension icon badge
+function updateBadge(text, color = '#10b981') {
+  try {
+    chrome.action.setBadgeText({ text });
+    chrome.action.setBadgeBackgroundColor({ color });
+  } catch {}
+}
+
+// Initialize state from storage
+chrome.storage.local.get(
+  ['autoEnabled', 'stats', 'userModelPreference', 'isolateTabs', 'pauseWhenUserActive', 'workerWindowId', 'workerTabIds'],
+  (result) => {
+    if (!result) return;
+    if (result.autoEnabled !== undefined) {
+      autoEnabled = result.autoEnabled;
+    }
+    if (result.isolateTabs !== undefined) {
+      isolateTabs = !!result.isolateTabs;
+    }
+    if (result.pauseWhenUserActive !== undefined) {
+      pauseWhenUserActive = !!result.pauseWhenUserActive;
+    }
+    if (result.workerWindowId != null) {
+      workerWindowId = result.workerWindowId;
+    }
+    if (result.workerTabIds && typeof result.workerTabIds === 'object') {
+      workerTabIds = {
+        claude: result.workerTabIds.claude || null,
+        gemini: result.workerTabIds.gemini || null
+      };
+    }
+    if (result.userModelPreference) {
+      userModelPreference = result.userModelPreference;
+    } else {
+      userModelPreference = 'auto';
+      chrome.storage.local.set({ userModelPreference: 'auto' });
+    }
+    updateModelBadge(userModelPreference);
+  }
+);
+
+// React to user model preference changes
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area === 'local' && changes.userModelPreference) {
+    userModelPreference = changes.userModelPreference.newValue;
+    updateModelBadge(userModelPreference);
+  }
+});
+
+// Alarm for reliable background wakeups (every 6s)
+chrome.alarms.create('checkBrainPoll', { periodInMinutes: 0.1 });
+chrome.alarms.create('checkHotReload', { periodInMinutes: 0.05 }); // Hot reload check (every 3s)
+chrome.alarms.create('checkQuotaSync', { periodInMinutes: 1 });
+
+function parseSwUsagePct(w) {
+  if (!w || typeof w !== 'object') return null;
+  const raw = w.utilization ?? w.pct ?? w.percent;
+  if (typeof raw !== 'number' || Number.isNaN(raw)) return null;
+  const scaled = raw <= 1 ? raw * 100 : raw;
+  return Math.max(0, Math.min(100, Math.round(scaled * 100) / 100));
+}
+
+function parseSwResetMs(w) {
+  if (!w || typeof w !== 'object') return null;
+  const r = w.resets_at ?? w.resetsAt ?? w.resetAt ?? w.resetMs;
+  if (r == null) return null;
+  if (typeof r === 'number') return r > 1e12 ? r : r * 1000;
+  const ts = Date.parse(String(r));
+  return Number.isNaN(ts) ? null : ts;
+}
+
+async function syncClaudeQuotaDirectlyFromWorker() {
+  try {
+    const orgRes = await fetch('https://claude.ai/api/organizations', { credentials: 'include' });
+    if (!orgRes || !orgRes.ok) return null;
+    const orgs = await orgRes.json();
+    if (!Array.isArray(orgs) || orgs.length === 0) return null;
+
+    const sortedOrgs = [...orgs].sort((a, b) => {
+      const aChat = Array.isArray(a?.capabilities) && a.capabilities.includes('chat') ? 0 : 1;
+      const bChat = Array.isArray(b?.capabilities) && b.capabilities.includes('chat') ? 0 : 1;
+      return aChat - bChat;
+    });
+
+    for (const org of sortedOrgs) {
+      if (!org || !org.uuid) continue;
+      const usageRes = await fetch(`https://claude.ai/api/organizations/${org.uuid}/usage`, { credentials: 'include' });
+      if (!usageRes || !usageRes.ok) continue;
+      const usage = await usageRes.json();
+      const fiveHour = usage?.five_hour || usage?.windows?.['5h'] || usage?.windows?.['5_hour'] || null;
+      const sevenDay = usage?.seven_day || usage?.windows?.['7d'] || usage?.windows?.['7_day'] || null;
+      const hasBuckets = Boolean(usage && typeof usage === 'object' && ('five_hour' in usage || 'seven_day' in usage || 'windows' in usage));
+
+      const sessionPct = parseSwUsagePct(fiveHour) ?? (hasBuckets && fiveHour === null ? 0 : null);
+      const weeklyPct = parseSwUsagePct(sevenDay) ?? (hasBuckets && sevenDay === null ? 0 : null);
+
+      const quota = {
+        sessionPct,
+        weeklyPct,
+        sessionResetMs: parseSwResetMs(fiveHour),
+        weeklyResetMs: parseSwResetMs(sevenDay),
+        source: 'sw_direct',
+        ...(sessionPct == null && weeklyPct == null ? { debugKeys: Object.keys(usage || {}) } : {})
+      };
+      await fetch(`${BRAIN_API_BASE}/api/quota`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ provider: 'claude', quota })
+      }).catch(() => {});
+      return quota;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+async function syncLiveQuotaTelemetry() {
+  let claudeTabReported = false;
+  for (const norm of ['claude', 'gemini']) {
+    try {
+      const cfg = PROVIDER_CONFIG[norm];
+      if (!cfg) continue;
+      const tabs = await withTimeout(chrome.tabs.query({ url: cfg.urlMatch }), 2500, 'tabs.query(quota)').catch(() => []);
+      const ownedId = workerTabIds[norm];
+      let reported = false;
+      for (const t of (tabs || [])) {
+        if (!t || t.id == null || t.discarded) continue;
+        const resp = await sendTabMessageSafe(t.id, { type: 'COLLECT_QUOTA' }, 1800);
+        if (resp && resp.ok && resp.quota) {
+          reported = true;
+          if (norm === 'claude') claudeTabReported = true;
+          break;
+        }
+      }
+      if (!reported && ownedId != null) {
+        const ownedAlive = await sendTabMessageSafe(ownedId, { type: 'PING' }, 800);
+        if (!ownedAlive || !ownedAlive.alive) {
+          chrome.tabs.reload(ownedId, () => { void (chrome.runtime && chrome.runtime.lastError); });
+        }
+      }
+    } catch {}
+  }
+  if (!claudeTabReported) {
+    await syncClaudeQuotaDirectlyFromWorker();
+  }
+}
+
+chrome.alarms.onAlarm.addListener(async (alarm) => {
+  if (alarm.name === 'checkBrainPoll') {
+    connectWebSocket();
+    pollBrain();
+  } else if (alarm.name === 'checkHotReload') {
+    const res = await safeFetchJson(`${BRAIN_API_BASE}/api/reload-check`);
+    if (res && res.reload) {
+      console.log('[AI Brain Bridge] Hot reload triggered by server! Reloading extension...');
+      chrome.runtime.reload();
+    }
+  } else if (alarm.name === 'checkQuotaSync') {
+    void syncLiveQuotaTelemetry();
+  }
+});
+
+// Wake lock port listener from content.js (keeps SW awake while Claude tab is open)
+chrome.runtime.onConnect.addListener((port) => {
+  if (port.name === 'claude_wake_port') {
+    connectWebSocket();
+  }
+});
+let _reinjectInProgress = false;
+
+async function reinjectOpenTabs() {
+  if (_reinjectInProgress) return;
+  _reinjectInProgress = true;
+  try {
+    for (const [provider, cfg] of Object.entries(PROVIDER_CONFIG)) {
+      let tabs = [];
+      try {
+        tabs = await chrome.tabs.query({ url: cfg.urlMatch });
+      } catch {
+        tabs = [];
+      }
+      for (const tab of (tabs || [])) {
+        if (!tab || tab.id == null || tab.discarded || tab.incognito) continue;
+
+        const pingRes = await sendTabMessageSafe(tab.id, { type: 'MOUNT_HANDOFF_PILL' }, 900);
+        if (pingRes && pingRes.ok) continue;
+
+        // Tab was open before extension reload; re-inject idempotent handoff UI + script without discarding user input
+        if (chrome.scripting && typeof chrome.scripting.executeScript === 'function') {
+          try {
+            await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ['handoff-ui.js'] });
+          } catch {}
+          let scriptInjected = false;
+          try {
+            await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: [cfg.scriptFile] });
+            scriptInjected = true;
+          } catch {}
+          if (!scriptInjected) {
+            try {
+              await chrome.scripting.executeScript({
+                target: { tabId: tab.id },
+                func: (prov) => {
+                  const ui = globalThis.__agHandoffUI;
+                  if (ui && typeof ui.ensureReverseHandoffWidgetMounted === 'function') {
+                    const fn = prov === 'claude'
+                      ? globalThis.extractClaudeConversationTranscript
+                      : globalThis.extractGeminiConversationTranscript;
+                    ui.ensureReverseHandoffWidgetMounted({ provider: prov, extractTranscriptFn: fn });
+                  }
+                },
+                args: [provider]
+              });
+            } catch {}
+          }
+        }
+      }
+    }
+  } finally {
+    _reinjectInProgress = false;
+  }
+}
+
+chrome.runtime.onStartup.addListener(() => {
+  connectWebSocket();
+  void syncLiveQuotaTelemetry();
+  void reinjectOpenTabs();
+});
+chrome.runtime.onInstalled.addListener(() => {
+  connectWebSocket();
+  void syncLiveQuotaTelemetry();
+  void reinjectOpenTabs();
+});
+
+// =========================================================================
+// Real-Time WebSocket Push Channel (Sub-Millisecond Transit & Keep-Alive)
+// =========================================================================
+let ws = null;
+let wsReconnectTimeout = null;
+
+function connectWebSocket() {
+  if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+    return;
+  }
+
+  try {
+    ws = new WebSocket('ws://127.0.0.1:4100/ws');
+
+    ws.onopen = () => {
+      console.log('[AI Brain Bridge] WebSocket push channel active on ws://127.0.0.1:4100/ws');
+      updateModelBadge(userModelPreference);
+      void syncLiveQuotaTelemetry();
+    };
+
+    ws.onmessage = async (event) => {
+      try {
+        const msg = JSON.parse(event.data);
+
+        // Heartbeat ping: replying with pong resets Chrome 116+ SW 30s idle timer!
+        if (msg.type === 'ping') {
+          if (ws && ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ type: 'pong' }));
+          }
+          return;
+        }
+
+        // Instant push: new consultation received from Antigravity in <1ms!
+        if (msg.type === 'job' && msg.consultation) {
+          const jobProvider = normalizeProvider(msg.consultation.provider);
+          console.log(`[AI Brain Bridge] Instant WebSocket push received [${jobProvider}]: ${msg.consultation.id} (${msg.consultation.title})`);
+          if (ws && ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ type: 'ack', id: msg.consultation.id }));
+          }
+          if (autoEnabled && isLaneReady(jobProvider)) {
+            const userBusy = await isUserBusyInPersonalTab(jobProvider);
+            if (userBusy.busy) {
+              remoteBgTrace(`[${jobProvider}] Yielding push ${msg.consultation.id}: user active in personal tab (${userBusy.reason})`);
+              updateBadge('USER', '#64748b');
+            } else {
+              void handleConsultation(msg.consultation);
+            }
+          }
+        }
+      } catch (err) {
+        console.warn('[AI Brain Bridge] WS message parse error:', err);
+      }
+    };
+
+    ws.onclose = () => {
+      ws = null;
+      if (!wsReconnectTimeout) {
+        wsReconnectTimeout = setTimeout(() => {
+          wsReconnectTimeout = null;
+          connectWebSocket();
+        }, 1000);
+      }
+    };
+
+    ws.onerror = () => {
+      try { ws.close(); } catch {}
+    };
+  } catch (e) {
+    console.warn('[AI Brain Bridge] WebSocket connection attempt error:', e);
+  }
+}
+connectWebSocket();
+
+// Backoff fallback polling loop (1000ms; WebSocket push already dispatches in <1ms)
+function startPolling() {
+  if (pollingInterval) clearInterval(pollingInterval);
+  pollingInterval = setInterval(pollBrain, 1000);
+}
+startPolling();
+
+// Check whether user is currently typing or generating in ANY personal (non-worker) tab for this provider
+async function isUserBusyInPersonalTab(provider, idleGraceMs = 25000) {
+  if (!pauseWhenUserActive) return { busy: false };
+  const cfg = PROVIDER_CONFIG[normalizeProvider(provider)];
+  if (!cfg) return { busy: false };
+
+  let tabs = [];
+  try {
+    tabs = await withTimeout(chrome.tabs.query({ url: cfg.urlMatch }), 2500, 'tabs.query(user)') || [];
+  } catch {
+    return { busy: false };
+  }
+
+  const ownedId = workerTabIds[normalizeProvider(provider)];
+  for (const t of tabs) {
+    if (!t || t.id == null) continue;
+    if (t.id === ownedId) continue;
+    if (workerWindowId != null && t.windowId === workerWindowId) continue;
+    const act = await sendTabMessageSafe(t.id, { type: 'GET_USER_ACTIVITY' }, 350);
+    if (!act || act.isAiBusyHere) continue;
+    if (act.isGenerating) {
+      return { busy: true, reason: 'personal_tab_generating', tabId: t.id };
+    }
+    if (act.lastUserInputAt > 0 && (Date.now() - act.lastUserInputAt) < idleGraceMs) {
+      return { busy: true, reason: 'personal_tab_typing', tabId: t.id };
+    }
+  }
+  return { busy: false };
+}
+
+// Check AI Brain independently per ready provider lane (allows true parallel execution)
+async function pollProviderLane(provider) {
+  if (!autoEnabled || !isLaneReady(provider)) return;
+  const data = await safeFetchJson(`${BRAIN_API_BASE}/api/pending?provider=${provider}`);
+  if (!data || !data.pending || !data.consultation) return;
+  const userBusy = await isUserBusyInPersonalTab(provider);
+  if (userBusy.busy) {
+    updateBadge('USER', '#64748b');
+    return;
+  }
+  await handleConsultation(data.consultation);
+}
+
+async function pollBrain() {
+  if (!autoEnabled) return;
+  const jobs = [];
+  if (isLaneReady('claude')) jobs.push(pollProviderLane('claude'));
+  if (isLaneReady('gemini')) jobs.push(pollProviderLane('gemini'));
+  if (jobs.length > 0) await Promise.all(jobs);
+}
+
+const PROVIDER_CONFIG = {
+  claude: {
+    urlMatch: '*://claude.ai/*',
+    newUrl: 'https://claude.ai/new',
+    baseUrl: 'https://claude.ai/',
+    scriptFile: 'content.js',
+    agentName: 'claude_chrome_extension',
+    isNewUrl: (url) => !!url && (url.endsWith('/new') || url.includes('/incognito'))
+  },
+  gemini: {
+    urlMatch: '*://gemini.google.com/*',
+    newUrl: 'https://gemini.google.com/app',
+    baseUrl: 'https://gemini.google.com/app',
+    scriptFile: 'gemini-content.js',
+    agentName: 'gemini_chrome_extension',
+    isNewUrl: (url) => !!url && /gemini\.google\.com(?:\/u\/\d+)?\/app\/?(?:\?.*)?$/i.test(url)
+  }
+};
+
+// Handle an incoming consultation independently on its provider lane (Claude or Gemini Neon)
+async function handleConsultation(consultation) {
+  const provider = normalizeProvider(consultation.provider);
+  const lane = lanes[provider];
+  if (lane.busy) return;
+  lane.busy = true;
+  lane.activeConsultId = consultation.id;
+  updateGlobalBadge();
+  const cfg = PROVIDER_CONFIG[provider];
+  console.log(`[AI Brain Bridge] Processing [${provider}] consultation: ${consultation.id} (${consultation.title})`);
+
+  try {
+    const claimRes = await safeFetchJson(`${BRAIN_API_BASE}/api/claim`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        consultationId: consultation.id,
+        agentName: cfg.agentName
+      })
+    });
+
+    if (!claimRes || !claimRes.success) {
+      return;
+    }
+
+    const leaseToken = claimRes.leaseToken ?? claimRes.consultation?.lease_token ?? null;
+    consultation.leaseToken = leaseToken;
+
+    const isContinue = !!(consultation.continueChat || (consultation.contextSnapshot && consultation.contextSnapshot.continueChat));
+    const targetChatUrl = consultation.chatUrl || (consultation.contextSnapshot && consultation.contextSnapshot.chatUrl) || null;
+    remoteBgTrace(`[${provider}] Claimed ${consultation.id} (lease=${leaseToken}, continue=${isContinue})`);
+
+    const providerTab = await getOrOpenProviderTab(provider, !isContinue, targetChatUrl);
+    if (!providerTab || !providerTab.id) {
+      remoteBgTrace(`[${provider}] No provider tab found or created`);
+      updateBadge('WAIT', '#f59e0b');
+      return;
+    }
+    remoteBgTrace(`[${provider}] Using tab ${providerTab.id} (${providerTab.url || 'loading'})`);
+
+    // Ping tab with 2s timeout to check if content script is active; if not, reload tab cleanly
+    let pingRes = await sendTabMessageSafe(providerTab.id, { type: 'PING' }, 2000);
+    let pingOk = !!(pingRes && pingRes.alive);
+
+    if (!pingOk) {
+      remoteBgTrace(`[${provider}] Content script not responding in tab ${providerTab.id}. Reloading tab...`);
+      await chrome.tabs.reload(providerTab.id);
+      await waitForTabComplete(providerTab.id);
+      for (let p = 0; p < 15; p++) {
+        const rePing = await sendTabMessageSafe(providerTab.id, { type: 'PING' }, 1500);
+        if (rePing && rePing.alive) {
+          pingOk = true;
+          break;
+        }
+        await new Promise(r => setTimeout(r, 250));
+      }
+      remoteBgTrace(`[${provider}] Post-reload ping=${pingOk}`);
+    }
+
+    let effort;
+    if (provider === 'gemini') {
+      const rawEff = (consultation.thinkingLevel || consultation.reasoningEffort || 'medium').toLowerCase();
+      effort = ['low', 'medium', 'high'].includes(rawEff) ? rawEff : 'medium';
+      consultation.provider = 'gemini';
+      consultation.reasoningEffort = effort;
+      consultation.thinkingLevel = effort;
+      consultation.modelPreference = consultation.modelPreference || 'Neon';
+    } else {
+      effort = ((userModelPreference && userModelPreference !== 'auto')
+        ? userModelPreference
+        : (consultation.reasoningEffort || 'low')).toLowerCase();
+      consultation.provider = 'claude';
+      consultation.reasoningEffort = effort;
+      consultation.modelPreference = `Sonnet 5.5 ${effort.charAt(0).toUpperCase() + effort.slice(1)}`;
+    }
+
+    remoteBgTrace(`[${provider}] Dispatching to tab ${providerTab.id} (Model=${consultation.modelPreference}, Effort=${effort})`);
+    let result = await dispatchToProviderTab(providerTab.id, consultation, cfg.scriptFile);
+    remoteBgTrace(`[${provider}] Dispatch finished for ${consultation.id}: success=${!!(result && result.success)} error=${(result && result.error) || 'none'}`);
+
+    let rotationCount = 0;
+    const visitedLabels = new Set();
+    while (result && result.rotated && rotationCount < 4) {
+      if (provider === 'claude') {
+        const userBusy = await isUserBusyInPersonalTab('claude', 45000);
+        if (userBusy.busy) {
+          remoteBgTrace(`[claude] Holding cookie rotation so personal Claude session stays undisturbed (${userBusy.reason})`);
+          result = {
+            error: `Yielded cookie rotation while personal Claude tab is active (${userBusy.reason})`,
+            rateLimited: true,
+            retryAfterMs: 30000,
+            message: result.message || 'Yielded to active personal Claude session'
+          };
+          break;
+        }
+      }
+      const nextLabel = String(result.switchedTo || result.label || '').trim();
+      if (nextLabel && visitedLabels.has(nextLabel)) {
+        result = {
+          error: result.message || 'All Claude accounts exhausted (cycle detected)',
+          rateLimited: true,
+          allAccountsExhausted: true,
+          retryAfterMs: 300000,
+          message: result.message || 'All Claude accounts exhausted'
+        };
+        break;
+      }
+      if (nextLabel) visitedLabels.add(nextLabel);
+      rotationCount++;
+      console.log(`[AI Brain Bridge] [${provider}] rotated account ("${nextLabel || 'backup'}") [#${rotationCount}]. Reloading ${cfg.newUrl} and retrying...`);
+      await chrome.tabs.update(providerTab.id, { url: cfg.newUrl });
+      await waitForTabComplete(providerTab.id);
+      for (let p = 0; p < 15; p++) {
+        try {
+          const rePing = await chrome.tabs.sendMessage(providerTab.id, { type: 'PING' });
+          if (rePing && rePing.alive) break;
+        } catch {}
+        await new Promise(r => setTimeout(r, 250));
+      }
+      result = await dispatchToProviderTab(providerTab.id, { ...consultation, forceNewChat: true, continueChat: false, recommendAccountRotation: false }, cfg.scriptFile);
+    }
+
+    if (result && result.success && result.responseText) {
+      attemptCounts.delete(consultation.id);
+      lane.cooldownUntil = 0;
+      console.log(`[AI Brain Bridge] [${provider}] responded! Submitting to AI Brain...`);
+      await safeFetchJson(`${BRAIN_API_BASE}/api/respond`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          consultationId: consultation.id,
+          leaseToken,
+          responseText: result.responseText,
+          metadata: {
+            provider,
+            engine: provider === 'gemini' ? `gemini-${String(consultation.modelPreference || 'neon').toLowerCase()}-${effort}` : `claude-sonnet-5.5-${effort}`,
+            observedModel: result.observedModel || null,
+            chatUrl: result.chatUrl || providerTab.url || null,
+            threadId: consultation.threadId || null,
+            completedAt: new Date().toISOString(),
+            groupAssignment: result.groupResult || null
+          }
+        })
+      });
+
+      chrome.storage.local.get(['stats'], (res) => {
+        const stats = (res && res.stats) || { totalCompleted: 0, lastId: null };
+        stats.totalCompleted += 1;
+        stats.lastId = consultation.id;
+        stats.lastAt = new Date().toLocaleTimeString();
+        chrome.storage.local.set({ stats });
+      });
+
+      const shouldCleanupEphemeral = Boolean(consultation.ephemeral === true || isSmokeTestConsultation(consultation));
+      if (shouldCleanupEphemeral) {
+        remoteBgTrace(`[${provider}] Cleaning up ephemeral chat tab ${providerTab.id}`);
+        sendTabMessageSafe(providerTab.id, { type: 'CLEANUP_EPHEMERAL', chatUrl: result.chatUrl }, 3000).catch(() => {});
+      }
+
+      if (!anyLaneBusy()) {
+        updateBadge('OK', '#10b981');
+        setTimeout(updateGlobalBadge, 5000);
+      }
+    } else if (result && result.modelNotFound) {
+      console.error(`[AI Brain Bridge] Strict model selection failed: ${result.error}`);
+      attemptCounts.delete(consultation.id);
+      updateBadge('NEON?', '#ef4444');
+      await safeFetchJson(`${BRAIN_API_BASE}/api/fail`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          consultationId: consultation.id,
+          provider,
+          reason: result.error || 'ModelNotFound: "Neon" not selectable in Gemini'
+        })
+      });
+    } else if (result && result.rateLimited) {
+      const retryAfterMs = result.retryAfterMs || 60000;
+      console.log(`[AI Brain Bridge] [${provider}] rate limit reached: ${result.message} (allExhausted=${!!result.allAccountsExhausted})`);
+      markLaneCooldown(provider, retryAfterMs);
+      if (result.allAccountsExhausted) {
+        attemptCounts.delete(consultation.id);
+        await safeFetchJson(`${BRAIN_API_BASE}/api/fail`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            consultationId: consultation.id,
+            provider,
+            reason: `all_accounts_exhausted: ${result.message || 'All Claude accounts hit limit'}`
+          })
+        });
+      } else {
+        await safeFetchJson(`${BRAIN_API_BASE}/api/rate-limited`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            consultationId: consultation.id,
+            provider,
+            retryAfterMs,
+            reason: result.message || 'Free tier message limit reached'
+          })
+        });
+      }
+      updateBadge('RATE', '#ef4444');
+    } else {
+      const errorMsg = (result && result.error) || 'Execution paused';
+      const isTransient = Boolean(result && result.transientError);
+      const isDeadThread = Boolean(result && result.deadThread);
+      const errClass = (result && result.errorClass) || (isTransient ? 'provider_transient_error' : 'execution_failed');
+      const attempts = (attemptCounts.get(consultation.id) || 0) + 1;
+      attemptCounts.set(consultation.id, attempts);
+
+      // Fail once cleanly instead of spamming duplicate browser chats on UI submission errors
+      console.warn(`[AI Brain Bridge] Consultation ${consultation.id} failed (${errorMsg}). Halting duplicate retries.`);
+      attemptCounts.delete(consultation.id);
+      if (/browser_send_failed|no_send_button/i.test(errorMsg)) {
+        const failedTabId = providerTab && providerTab.id;
+        if (workerTabIds[provider] === failedTabId || workerTabIds[provider] != null) {
+          workerTabIds[provider] = null;
+          saveWorkerState();
+        }
+        if (isolateTabs && workerWindowId != null && failedTabId != null && providerTab.windowId === workerWindowId && chrome.tabs && typeof chrome.tabs.remove === 'function') {
+          await chrome.tabs.remove(failedTabId).catch(() => {});
+        }
+      }
+      updateBadge('ERR', '#ef4444');
+      await safeFetchJson(`${BRAIN_API_BASE}/api/fail`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          consultationId: consultation.id,
+          provider,
+          reason: errorMsg,
+          errorClass: errClass,
+          transientError: isTransient,
+          deadThread: isDeadThread,
+          chatUrl: (result && result.chatUrl) || null
+        })
+      });
+      const shouldCleanupDeadTurn1 = isTransient && !consultation.continueChat;
+      if (shouldCleanupDeadTurn1 || consultation.ephemeral === true || isSmokeTestConsultation(consultation)) {
+        sendTabMessageSafe(providerTab.id, {
+          type: 'CLEANUP_EPHEMERAL',
+          cleanupFailed: shouldCleanupDeadTurn1,
+          chatUrl: (result && result.chatUrl) || null
+        }, 3000).catch(() => {});
+      }
+      setTimeout(updateGlobalBadge, 5000);
+    }
+  } catch (err) {
+    remoteBgTrace(`[${provider}] handleConsultation caught error: ${err && err.message}`);
+    markLaneCooldown(provider, 5000);
+    updateBadge('ERR', '#ef4444');
+    await safeFetchJson(`${BRAIN_API_BASE}/api/fail`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        consultationId: consultation.id,
+        provider,
+        reason: (err && err.message) || 'Background tab error'
+      })
+    });
+    setTimeout(updateGlobalBadge, 5000);
+  } finally {
+    lane.busy = false;
+    lane.activeConsultId = null;
+    updateGlobalBadge();
+  }
+}
+
+async function withTimeout(promise, ms, label) {
+  let timer;
+  try {
+    return await Promise.race([
+      Promise.resolve(promise),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`${label} timed out (${ms}ms)`)), ms);
+      })
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function getOrOpenProviderTab(provider = 'claude', forceNew = true, targetChatUrl = null) {
+  const norm = normalizeProvider(provider);
+  const cfg = PROVIDER_CONFIG[norm] || PROVIDER_CONFIG.claude;
+  const canIsolateWindow = isolateTabs && chrome.windows && typeof chrome.windows.create === 'function';
+
+  // Helper: sync a resolved worker tab to its requested URL cleanly
+  const syncTabNavigation = async (tab) => {
+    if (!tab || tab.id == null) return tab;
+    if (tab.discarded) {
+      remoteBgTrace(`[${norm}] Reloading discarded worker tab ${tab.id}`);
+      await withTimeout(chrome.tabs.reload(tab.id), 5000, 'tabs.reload');
+      await waitForTabComplete(tab.id);
+    } else if (targetChatUrl && tab.url !== targetChatUrl && !tab.url.startsWith(targetChatUrl)) {
+      remoteBgTrace(`[${norm}] Navigating worker tab ${tab.id} to thread URL: ${targetChatUrl}`);
+      await withTimeout(chrome.tabs.update(tab.id, { url: targetChatUrl }), 5000, 'tabs.update(thread)');
+      await waitForTabComplete(tab.id);
+    } else if (forceNew && !cfg.isNewUrl(tab.url)) {
+      remoteBgTrace(`[${norm}] Navigating worker tab ${tab.id} from ${tab.url} to fresh chat: ${cfg.newUrl}`);
+      await withTimeout(chrome.tabs.update(tab.id, { url: cfg.newUrl }), 5000, 'tabs.update(new)');
+      await waitForTabComplete(tab.id);
+      return await withTimeout(chrome.tabs.get ? chrome.tabs.get(tab.id) : Promise.resolve(tab), 3000, 'tabs.get').catch(() => tab);
+    }
+    return tab;
+  };
+
+  if (canIsolateWindow) {
+    // STRICT OWNERSHIP: Never touch any tab/window that the user opened for personal work.
+    if (workerWindowId != null && typeof chrome.windows.get === 'function') {
+      const winAlive = await withTimeout(chrome.windows.get(workerWindowId), 2000, 'windows.get').catch(() => null);
+      if (!winAlive) {
+        workerWindowId = null;
+        workerTabIds = { claude: null, gemini: null };
+        saveWorkerState();
+      }
+    }
+
+    const ownedTabId = workerTabIds[norm];
+    if (ownedTabId != null) {
+      let ownedTab = null;
+      if (typeof chrome.tabs.get === 'function') {
+        ownedTab = await withTimeout(chrome.tabs.get(ownedTabId), 2500, 'tabs.get(worker)').catch(() => null);
+      } else {
+        const all = await withTimeout(chrome.tabs.query({ url: cfg.urlMatch }), 3000, 'tabs.query(owned)').catch(() => []);
+        ownedTab = (all || []).find(t => t.id === ownedTabId) || null;
+      }
+      if (ownedTab && (workerWindowId == null || ownedTab.windowId === workerWindowId)) {
+        remoteBgTrace(`[${norm}] Reusing dedicated worker tab ${ownedTab.id} (window=${ownedTab.windowId})`);
+        return await syncTabNavigation(ownedTab);
+      }
+      workerTabIds[norm] = null;
+      saveWorkerState();
+    }
+
+    const url = targetChatUrl || (forceNew ? cfg.newUrl : cfg.baseUrl);
+    if (workerWindowId != null) {
+      remoteBgTrace(`[${norm}] Opening background worker tab in AI Brain window ${workerWindowId}: ${url}`);
+      const tab = await withTimeout(
+        chrome.tabs.create({ windowId: workerWindowId, url, active: false }),
+        5000,
+        'tabs.create(worker_win)'
+      );
+      if (tab && tab.id != null) {
+        workerTabIds[norm] = tab.id;
+        saveWorkerState();
+        await waitForTabComplete(tab.id);
+      }
+      return tab;
+    }
+
+    remoteBgTrace(`[${norm}] Creating dedicated unfocused AI Brain worker window: ${url}`);
+    const createdWin = await withTimeout(
+      chrome.windows.create({ url, type: 'normal', focused: false }),
+      8000,
+      'windows.create(worker)'
+    );
+    workerWindowId = (createdWin && createdWin.id != null) ? createdWin.id : null;
+    let newTab = (createdWin && Array.isArray(createdWin.tabs) && createdWin.tabs[0]) ? createdWin.tabs[0] : null;
+    if (!newTab && workerWindowId != null) {
+      const winTabs = await withTimeout(chrome.tabs.query({ windowId: workerWindowId }), 3000, 'tabs.query(workerWin)').catch(() => []);
+      newTab = (winTabs || [])[0] || null;
+    }
+    if (newTab && newTab.id != null) {
+      workerTabIds[norm] = newTab.id;
+      saveWorkerState();
+      await waitForTabComplete(newTab.id);
+    }
+    return newTab;
+  }
+
+  // Fallback path (test environments without chrome.windows or user disabled isolateTabs): prefer owned/inactive tab
+  remoteBgTrace(`[${norm}] Querying tabs (${cfg.urlMatch})...`);
+  const tabs = await withTimeout(chrome.tabs.query({ url: cfg.urlMatch }), 5000, 'tabs.query');
+  remoteBgTrace(`[${norm}] Found ${tabs ? tabs.length : 0} tab(s)`);
+  if (tabs && tabs.length > 0) {
+    const ownedId = workerTabIds[norm];
+    const tab = (ownedId != null ? tabs.find(t => t.id === ownedId) : null)
+      || tabs.find(t => !t.discarded && !t.active)
+      || tabs.find(t => !t.discarded)
+      || tabs[0];
+    if (tab && tab.id != null) workerTabIds[norm] = tab.id;
+    return await syncTabNavigation(tab);
+  }
+
+  const url = targetChatUrl || (forceNew ? cfg.newUrl : cfg.baseUrl);
+  remoteBgTrace(`[${norm}] Creating background tab: ${url}`);
+  const newTab = await withTimeout(chrome.tabs.create({ url, active: false }), 5000, 'tabs.create');
+  if (newTab && newTab.id != null) {
+    workerTabIds[norm] = newTab.id;
+    await waitForTabComplete(newTab.id);
+  }
+  return newTab;
+}
+
+function waitForTabComplete(tabId, timeoutMs = 15000) {
+  return new Promise((resolve) => {
+    let resolved = false;
+    const finish = () => {
+      if (resolved) return;
+      resolved = true;
+      chrome.tabs.onUpdated.removeListener(listener);
+      clearInterval(pollTimer);
+      clearTimeout(timeoutTimer);
+      setTimeout(resolve, 200);
+    };
+    const listener = (id, changeInfo) => {
+      if (id === tabId && changeInfo.status === 'complete') finish();
+    };
+    chrome.tabs.onUpdated.addListener(listener);
+    const pollTimer = setInterval(() => {
+      if (chrome.tabs && typeof chrome.tabs.get === 'function') {
+        chrome.tabs.get(tabId, (t) => {
+          void (chrome.runtime && chrome.runtime.lastError);
+          if (t && t.status === 'complete') finish();
+        });
+      }
+    }, 350);
+    const timeoutTimer = setTimeout(finish, timeoutMs);
+  });
+}
+
+async function ensureContentScriptInjected(tabId, scriptFile = 'content.js') {
+  try {
+    const isAlive = await new Promise((resolve) => {
+      chrome.tabs.sendMessage(tabId, { type: 'PING' }, (res) => {
+        const err = chrome.runtime.lastError;
+        if (err || !res || !res.alive) {
+          resolve(false);
+        } else {
+          resolve(true);
+        }
+      });
+    });
+
+    if (isAlive) return true;
+
+    await chrome.scripting.executeScript({
+      target: { tabId },
+      files: [scriptFile]
+    });
+    await new Promise(r => setTimeout(r, 200));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function dispatchToProviderTab(tabId, consultation, scriptFile = 'content.js', retries = 3) {
+  await ensureContentScriptInjected(tabId, scriptFile);
+
+  // Service-worker IPC pulse every 500ms wakes background Chrome tabs (defeating 60s DOM timer throttling)
+  const heartbeatId = setInterval(() => {
+    try {
+      chrome.tabs.sendMessage(tabId, { type: 'CHECK_STATUS', consultationId: consultation.id }, () => {
+        void chrome.runtime.lastError;
+      });
+    } catch {}
+  }, 500);
+
+  return new Promise((resolve) => {
+    let resolved = false;
+    const finish = (payload) => {
+      if (resolved) return;
+      resolved = true;
+      clearTimeout(safetyTimer);
+      clearInterval(heartbeatId);
+      resolve(payload);
+    };
+    const safetyTimer = setTimeout(() => {
+      finish({ error: 'dispatchToProviderTab safety timeout (240s)' });
+    }, 240000);
+
+    async function trySend(attempt) {
+      try {
+        chrome.tabs.sendMessage(tabId, { type: 'EXECUTE_CONSULTATION', consultation }, async (response) => {
+          if (resolved) return;
+          const err = chrome.runtime.lastError;
+          if (err) {
+            const errMsg = err.message || 'Connection error';
+            if (attempt < retries) {
+              await ensureContentScriptInjected(tabId, scriptFile);
+              setTimeout(() => trySend(attempt + 1), 800);
+            } else {
+              finish({ error: errMsg });
+            }
+          } else {
+            finish(response || { error: 'No response from content script' });
+          }
+        });
+      } catch (e) {
+        finish({ error: e.message });
+      }
+    }
+    trySend(1);
+  });
+}
+
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  if (msg.type === 'TOGGLE_AUTO') {
+    autoEnabled = msg.enabled;
+    chrome.storage.local.set({ autoEnabled });
+    updateGlobalBadge();
+    sendResponse({ success: true, autoEnabled });
+  } else if (msg.type === 'TOGGLE_ISOLATE_TABS') {
+    isolateTabs = !!msg.enabled;
+    saveWorkerState();
+    sendResponse({ success: true, isolateTabs });
+  } else if (msg.type === 'TOGGLE_USER_PRIORITY') {
+    pauseWhenUserActive = !!msg.enabled;
+    saveWorkerState();
+    sendResponse({ success: true, pauseWhenUserActive });
+  } else if (msg.type === 'GET_WORKER_STATE') {
+    sendResponse({ success: true, isolateTabs, pauseWhenUserActive, workerWindowId, workerTabIds });
+  } else if (msg.type === 'CHECK_IS_WORKER_TAB') {
+    const tabId = sender?.tab?.id;
+    const isTrackedWorker = tabId != null && Object.values(workerTabIds).includes(tabId);
+    const inWorkerWindow = Boolean(isolateTabs && workerWindowId != null && sender?.tab?.windowId === workerWindowId);
+    const isWorkerTab = Boolean(isTrackedWorker && inWorkerWindow);
+    sendResponse({ ok: true, isWorkerTab });
+  } else if (msg.type === 'FETCH_PROJECTS_LIST') {
+    safeFetchJson(`${BRAIN_API_BASE}/api/projects`)
+      .then(res => sendResponse(res || { ok: false, projects: [] }))
+      .catch(err => sendResponse({ ok: false, projects: [], error: err.message }));
+    return true;
+  } else if (msg.type === 'SUBMIT_REVERSE_HANDOFF') {
+    safeFetchJson(`${BRAIN_API_BASE}/api/handoff`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(msg.payload || {})
+    })
+      .then(res => sendResponse(res || { ok: false, error: 'Empty daemon response' }))
+      .catch(err => sendResponse({ ok: false, error: err.message }));
+    return true;
+  } else if (msg.type === 'FOCUS_WORKER_WINDOW') {
+    if (workerWindowId != null && chrome.windows?.update) {
+      chrome.windows.update(workerWindowId, { focused: true }, () => {
+        if (chrome.runtime.lastError) {
+          chrome.tabs.create({ url: 'https://claude.ai/new' });
+        }
+      });
+    } else {
+      getOrOpenProviderTab('claude', true, null).then(() => {
+        if (workerWindowId != null && chrome.windows?.update) {
+          chrome.windows.update(workerWindowId, { focused: true }, () => { void chrome.runtime.lastError; });
+        }
+      });
+    }
+    sendResponse({ success: true });
+  } else if (msg.type === 'TRIGGER_POLL') {
+    pollBrain().then(() => sendResponse({ success: true }));
+    return true;
+  } else if (msg.type === 'LOG_TRACE' && msg.msg) {
+    fetch(`${BRAIN_API_BASE}/api/log`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ msg: msg.msg })
+    }).catch(() => {});
+    sendResponse({ ok: true });
+  } else if (msg.type === 'ACTIVATE_WORKER_TAB') {
+    const tabId = sender?.tab?.id;
+    const isOwned = tabId != null && (workerTabIds.gemini === tabId || workerTabIds.claude === tabId);
+    if (!isOwned || !chrome.tabs || typeof chrome.tabs.update !== 'function') {
+      sendResponse({ ok: false, reason: 'not_worker_tab' });
+      return false;
+    }
+    const winId = sender?.tab?.windowId;
+    (async () => {
+      if (winId != null && chrome.windows?.get && chrome.windows?.update) {
+        try {
+          const win = await chrome.windows.get(winId);
+          if (win && win.state === 'minimized') {
+            await chrome.windows.update(winId, { state: 'normal', focused: false });
+          }
+        } catch {}
+      }
+      await chrome.tabs.update(tabId, { active: true });
+      sendResponse({ ok: true, tabId });
+    })().catch((err) => sendResponse({ ok: false, error: err && err.message }));
+    return true;
+  } else if (msg.type === 'REPORT_PROVIDER_QUOTA' && msg.provider && msg.quota) {
+    fetch(`${BRAIN_API_BASE}/api/quota`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ provider: msg.provider, quota: msg.quota })
+    })
+      .then(() => sendResponse({ ok: true }))
+      .catch(() => sendResponse({ ok: false }));
+    return true;
+  } else if (msg.type === 'EXECUTE_MAIN_WORLD_ATTACH' && sender?.tab?.id) {
+    // Runs in page MAIN world so Angular/Quill trusts synthetic ClipboardEvent / file upload
+    chrome.scripting.executeScript({
+      target: { tabId: sender.tab.id },
+      world: 'MAIN',
+      args: [msg.text, msg.filename || 'brain-context.txt', msg.mode || 'file'],
+      func: (payloadText, fileName, pasteMode) => {
+        try {
+          const dt = new DataTransfer();
+          const ed = document.querySelector('div.ProseMirror[contenteditable="true"], rich-textarea .ql-editor, .ql-editor[contenteditable="true"], [contenteditable="true"][role="textbox"], div[contenteditable="true"]');
+          const fireEnter = () => {
+            if (!ed) return false;
+            ed.focus();
+            const ev = { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true, composed: true };
+            ed.dispatchEvent(new KeyboardEvent('keydown', ev));
+            ed.dispatchEvent(new KeyboardEvent('keypress', ev));
+            ed.dispatchEvent(new KeyboardEvent('keyup', ev));
+            return true;
+          };
+          if (pasteMode === 'main_enter') {
+            return fireEnter() ? { ok: true, method: 'main_enter' } : { ok: false, error: 'no_editor' };
+          }
+          if (pasteMode === 'click_send') {
+            const sendSelector = [
+              'button[aria-label="Send message"]',
+              'button[aria-label="Send Message"]',
+              'button[data-test-id="send-button"]',
+              'button.send-button',
+              'button[data-testid*="send" i]:not([data-testid*="feedback" i])',
+              'button[aria-label*="Send" i]:not([aria-label*="feedback" i])',
+              'fieldset button[type="submit"]',
+              'form button[type="submit"]'
+            ].join(', ');
+            const isBtnVisible = (el) => {
+              if (!el || el.getAttribute('aria-hidden') === 'true') return false;
+              const style = window.getComputedStyle(el);
+              if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) return false;
+              const rect = el.getBoundingClientRect();
+              return rect.width > 0 && rect.height > 0;
+            };
+            const candidates = Array.from(document.querySelectorAll(sendSelector)).filter(isBtnVisible);
+            const btn = candidates.find((el) => !el.disabled && el.getAttribute('aria-disabled') !== 'true') || null;
+            if (btn) {
+              try { btn.scrollIntoView({ block: 'center', inline: 'center' }); } catch {}
+              const r = btn.getBoundingClientRect();
+              const cx = r.left + r.width / 2;
+              const cy = r.top + r.height / 2;
+              const hit = document.elementFromPoint(cx, cy);
+              const target = (hit && (hit === btn || btn.contains(hit))) ? hit : btn;
+              const pOpts = { bubbles: true, cancelable: true, composed: true, view: window, clientX: cx, clientY: cy, button: 0, pointerId: 1, pointerType: 'mouse', isPrimary: true };
+              btn.focus();
+              target.dispatchEvent(new PointerEvent('pointerdown', { ...pOpts, buttons: 1 }));
+              target.dispatchEvent(new MouseEvent('mousedown', { ...pOpts, buttons: 1 }));
+              target.dispatchEvent(new PointerEvent('pointerup', { ...pOpts, buttons: 0 }));
+              target.dispatchEvent(new MouseEvent('mouseup', { ...pOpts, buttons: 0 }));
+              btn.click();
+              return { ok: true, method: 'main_click_send', candidateCount: candidates.length };
+            }
+            if (fireEnter()) return { ok: true, method: 'main_enter', candidateCount: candidates.length };
+            return { ok: false, error: 'no_send_button', candidateCount: candidates.length };
+          }
+          if (pasteMode === 'inline_paste') {
+            dt.setData('text/plain', payloadText);
+            if (ed) {
+              ed.focus();
+              if ((ed.innerText || '').trim().length > 0) {
+                try { document.execCommand('selectAll', false, null); } catch {}
+              }
+              ed.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+              const afterLen = (ed.innerText || '').trim().length;
+              if (afterLen < Math.min(payloadText.length, 16)) {
+                try { document.execCommand('insertText', false, payloadText); } catch {}
+              }
+              ed.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertFromPaste', data: payloadText }));
+              ed.dispatchEvent(new Event('change', { bubbles: true }));
+              return { ok: true, method: 'inline_paste', edLen: (ed.innerText || '').trim().length };
+            }
+            return { ok: false, error: 'no_editor' };
+          }
+          dt.items.add(new File([payloadText], fileName, { type: 'text/plain' }));
+          if (ed) {
+            ed.focus();
+            ed.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+            return { ok: true, method: 'paste' };
+          }
+          const fileInput = document.querySelector('input[type="file"]');
+          if (fileInput) {
+            fileInput.files = dt.files;
+            fileInput.dispatchEvent(new Event('change', { bubbles: true }));
+            return { ok: true, method: 'file_input' };
+          }
+          return { ok: false, error: 'no_target_element' };
+        } catch (err) {
+          return { ok: false, error: err.message };
+        }
+      }
+    }).then((results) => {
+      sendResponse((results && results[0] && results[0].result) || { ok: false });
+    }).catch((err) => {
+      sendResponse({ ok: false, error: err.message });
+    });
+    return true;
+  }
+});

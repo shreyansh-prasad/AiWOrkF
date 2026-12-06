@@ -1,0 +1,27 @@
+node_modules/
+operational_state.db
+operational_state.db-shm
+operational_state.db-wal
+*.log
+.DS_Store
+.claude-accounts.json
+.chrome-profiles/
+.ngrok-domain
+tunnel-url.txt
+
+# AI Brain Leak Denylist
+*transcript*
+.system_generated
+*.jsonl
+conversations/
+scratch/
+*.db-shm
+*.db-wal
+test_*.db*
+.daemon.pid
+.daemon.lock
+__pycache__/
+*.pyc
+cloudflared.exe
+.locks/.preflight-ack
+.locks/claims/

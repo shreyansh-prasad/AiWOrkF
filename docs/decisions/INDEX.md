@@ -1,0 +1,18 @@
+# Architectural Decision Records (INDEX)
+
+Only hard-to-reverse, non-obvious architectural trade-offs are recorded here. Do not reverse or re-propose rejected options without checking the revisit criteria inside each ADR.
+
+| ID | Decision | Status | Summary |
+|---|---|---|---|
+| [0001](./0001-antigravity-primary-agent.md) | Antigravity IDE as Primary Agent | Accepted | Reversed earlier Claude-first design; Antigravity owns tasks, coding, and tests, consulting Claude only when needed. |
+| [0002](./0002-official-mcp-over-browser-automation.md) | Official Remote MCP Over Browser Automation | Accepted | Rejected Puppeteer/Playwright DOM scraping and cookie reuse in favor of Claude official custom remote MCP. |
+| [0003](./0003-manual-store-and-forward-handoff.md) | Manual Store-and-Forward Handoff | Accepted | Explicit user triggers move consultations/tasks between Antigravity and Claude; no unsupported IDE auto-wake. |
+| [0004](./0004-shared-brain-dual-mcp-interfaces.md) | One Shared Brain, Two RBAC MCP Interfaces | Accepted | Single Node.js/TS core + SQLite + Obsidian serving distinct local Antigravity and remote Claude MCP tool sets. |
+| [0005](./0005-obsidian-canonical-sqlite-operational.md) | Three-Layer Memory Separation | Accepted | Obsidian Markdown = permanent truth, SQLite = operational state, Miyo/FTS5 = replaceable derived index; pending approval gate. |
+| [0006](./0006-deterministic-retrieval-and-context-compiler.md) | Deterministic Retrieval & Replaceable Adapter First | Accepted | Two-stage Context Compiler behind a provider interface; defer Tree-sitter, local embeddings, and rerankers until benchmarked. |
+| [0007](./0007-antigravity-native-claude-is-temporary.md) | Native Antigravity Claude Is Optional/Temporary | Accepted | Treat Antigravity free-tier Claude models (documented removal Nov 18, 2026) as temporary fallback, never core architecture. |
+| [0008](./0008-remote-mcp-streamable-http-tunnel.md) | Remote MCP Transport: Streamable HTTP over HTTPS Tunnel | Accepted | `[VERIFIED P0-TEST-F]` Claude Web Free custom connector requires a plain HTTPS URL. Transport is Streamable HTTP (not stdio). Tunnel provider: Cloudflare Tunnel (primary), Tailscale Funnel (fallback). Token auth embedded in URL path/query param. |
+| [0009](./0009-self-healing-everyday-chrome-and-claudeswitch.md) | Everyday Chrome, ClaudeSwitch Failover & Live FTS5 | Accepted | Isolated worker window in Everyday Chrome profile, parallel Claude/Gemini provider lanes, SSE-driven ClaudeSwitch account rotation, and live Obsidian FTS5 watcher. |
+| [0010](./0010-consultation-optimizations-and-parallel-pipeline.md) | Consultation Optimizations & Parallel Fast-Path | Accepted | Stable Pod Cache keys (volatile-stripped), in-flight deduplication Map, zero-trace sidebar hygiene (Temporary chat & delete), DOM send verification, EventEmitter wakeups, parallel `Promise.any` racing, and pure-Node `searchRepoText`. |
+| [0011](./0011-reverse-handoff-claude-gemini-to-antigravity.md) | Reverse Handoff Pipeline (Claude / Neon First → Antigravity) | Accepted | 1-click browser capture UI + project picker (`C:\Projects\*`), lossless `.agent-state/handoffs/` storage, `WRONG_WORKSPACE_MISMATCH` hard guard, Pre-Q&A confirmation gate, Mode A Starter Pack hydration & Mode B 6-point cross-examination. |
+| [0012](./0012-quota-aware-adaptive-routing.md) | Quota-Aware Adaptive Effort, Rotation & Provider Arbitrage | Accepted | 5-zone headroom policy (`HEALTHY`/`CONSERVE`/`SCARCE`/`CRITICAL`/`EXHAUSTED`), reset-proximity dampener, 200K bloat guard, `GET/POST /api/quota`, preemptive ClaudeSwitch rotation, Gemini Neon→Fast downgrade, and live extension telemetry. |

@@ -1,0 +1,91 @@
+name: GRAVITAS Verify
+
+on:
+  push:
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:  # lets the contributor-sync bot trigger CI on its own PRs
+
+permissions:
+  contents: read
+
+jobs:
+  gravitas-verify:
+    name: GRAVITAS Verification Gate
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ['3.9', '3.12', '3.14']
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Setup Node for adapter tests
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install package and benchmark validator dependencies
+        run: python -m pip install . -r benchmarks/runner/requirements.txt
+
+      - name: Run unit and runtime tests
+        run: python -m unittest discover -s tests -v
+
+      - name: Audit schemas, manifest, hooks, and claims
+        run: python benchmarks/runner/audit.py
+
+      - name: Benchmark harness offline checks
+        run: |
+          python eval/judge_calibration.py --samples eval/judge-calibration/samples.jsonl
+          python -m unittest tests.test_bench_infra tests.test_eval_hardening
+          rm -rf /tmp/harvest-smoke && mkdir -p /tmp/harvest-smoke
+          python benchmarks/runner/harvest.py --source . --task-id SMOKE-001 --lane isolated-bug-fix --title "smoke" --description "smoke harvest" --criterion "Hidden passes" --out-dir /tmp/harvest-smoke
+          test -f /tmp/harvest-smoke/SMOKE-001.yaml
+          test -f /tmp/harvest-smoke/SMOKE-001.validator.json
+
+      - name: Validate published benchmark fixtures, if any
+        run: python benchmarks/runner/validate.py --episodes benchmarks/results --allow-empty
+
+      - name: Compile native hook scripts
+        run: python -m py_compile gravitas_cli.py gravitas_init.py scripts/bundle_manifest.py plugins/gravitas-antigravity/scripts/*.py skills/gravitas/scripts/*.py benchmarks/runner/*.py
+
+      - name: Smoke-test installed CLI
+        run: gravitas doctor
+
+      - name: Package build and clean install smoke test
+        run: |
+          python -m pip install build
+          package_dir="$(mktemp -d "$RUNNER_TEMP/gravitas-package.XXXXXX")"
+          python -m build --outdir "$package_dir/artifacts"
+          python -m venv "$package_dir/venv"
+          "$package_dir/venv/bin/python" -m pip install "$package_dir"/artifacts/*.whl
+          "$package_dir/venv/bin/python" scripts/check_installed_package.py
+
+      - name: Validate portable skill structure
+        run: python .github/scripts/validate_skill.py
+
+      - name: Build and validate Native bundle
+        run: |
+          bash scripts/build-native-bundle.sh
+          test -f dist/gravitas-antigravity/plugin.json
+          test -f dist/gravitas-antigravity/hooks.json
+          test -f dist/gravitas-antigravity/skills/gravitas/SKILL.md
+          test -f dist/gravitas-antigravity/skills/gravitas-highstakes/SKILL.md
+          test -f dist/gravitas-antigravity/rules/gravitas-invariants.md
+          test -f dist/gravitas-antigravity/scripts/pre_tool.py
+          test -f dist/gravitas-antigravity/scripts/gravitas_action.py
+          test -f dist/gravitas-antigravity/scripts/gravitas_policy.py
+          test -f dist/gravitas-antigravity/SHA256SUMS
+          git diff --exit-code -- dist/gravitas-antigravity
+
+      - name: Validate public README claims
+        run: python scripts/check_readme_claims.py
+
+      - name: Success
+        run: 'echo "VERDICT: PASS — all checks clean"'

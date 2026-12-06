@@ -1,0 +1,5 @@
+---
+description: Universal AI Brain rules pointer
+alwaysApply: true
+---
+Read and strictly follow `AGENTS.md` at the repository root before planning, editing, or running commands. Load deeper files only via its Context Pointer Table.
