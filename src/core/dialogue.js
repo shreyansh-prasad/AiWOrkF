@@ -92,6 +92,15 @@ export function formatProviderHealthAlert({
 /**
  * Extracts explicit numbered items or named subsections requested in goal/deliverable (e.g. "(1) A, (2) B, (3) C").
  */
+function isTurn1NegationResponse(text = '') {
+  const clean = String(text || '').trim();
+  if (!clean || clean.length > 1400) return false;
+  if (/```[\s\S]*```/.test(clean) && clean.length > 500) return false;
+  return /^(?:I cannot inspect|No (?:workspace |repository |source |relevant )?files\b|No files,\s*code\b|I do not have access to)/i.test(clean)
+    || (/\b(?:cannot inspect|not attached|no (?:workspace |repository |source )?files (?:or|were) attached)\b/i.test(clean.slice(0, 320))
+      && /\b(?:please share|share the following|paste the file)\b/i.test(clean));
+}
+
 export function extractExpectedDeliverableParts(goal = '', deliverable = '') {
   const combined = `${goal || ''}\n${deliverable || ''}`;
   const items = [];
@@ -284,7 +293,9 @@ export function analyzePeerResponse({
     }
   }
 
-  if (mode !== 'edit' && rawText.length < 90 && (String(goal || '').length > 80 || expectedParts.length >= 2 || /[,:\-—]$/.test(rawText))) {
+  if (mode !== 'edit' && isTurn1NegationResponse(rawText)) {
+    reasons.push('turn1_unhelpful_negation');
+  } else if (mode !== 'edit' && rawText.length < 90 && (String(goal || '').length > 80 || expectedParts.length >= 2 || /[,:\-—]$/.test(rawText))) {
     reasons.push('too_short_for_requested_deliverable');
   }
 
@@ -345,11 +356,17 @@ export function buildReactiveFollowUpPrompt({
   const normProv = normalizeProvider(provider);
   const evalResult = analysis || analyzePeerResponse({ provider: normProv, responseText: previousResponse, goal, deliverable });
   const prevClean = String(previousResponse || '').trim();
-  const coveredLabel = evalResult.completedParts?.length > 0
-    ? evalResult.completedParts.join('; ')
-    : prevClean.split(/\r?\n/).find(Boolean)?.slice(0, 140) || 'the initial opening section';
+  const prevWasNegation = Boolean(evalResult.reasons?.includes('turn1_unhelpful_negation') || isTurn1NegationResponse(prevClean));
+  const coveredLabel = prevWasNegation
+    ? ''
+    : (evalResult.completedParts?.length > 0
+        ? evalResult.completedParts.join('; ')
+        : prevClean.split(/\r?\n/).find(Boolean)?.slice(0, 140) || 'the initial opening section');
 
   const gapLines = [];
+  if (prevWasNegation) {
+    gapLines.push(`Answer "${goal}" directly now using the description already provided; state brief assumptions if specific source files aren't pasted, and list optional files to inspect at the end.`);
+  }
   if (evalResult.missingParts?.length > 0) {
     gapLines.push(`Cover the remaining missing items in full: ${evalResult.missingParts.join('; ')}.`);
   }
@@ -368,17 +385,17 @@ export function buildReactiveFollowUpPrompt({
   }
 
   if (normProv === 'gemini') {
-    return [
-      '# Prior Response Anchor',
-      `Already covered in the previous reply: ${coveredLabel}`,
-      '',
-      '# Targeted Follow-Up',
-      'Continue in this same chat without repeating already-completed sections:',
-      ...gapLines.map((line, idx) => `${idx + 1}. ${line}`),
-      '',
-      '# Constraints',
-      '1. Ask clarifying questions if any workspace file or requirement remains unclear.'
-    ].join('\n');
+    const parts = [];
+    if (coveredLabel) {
+      parts.push(`# Prior Response Anchor\nAlready covered in the previous reply: ${coveredLabel}`);
+    }
+    parts.push(
+      `# Targeted Follow-Up\n${coveredLabel ? 'Continue in this same chat without repeating already-completed sections:\n' : 'Continue in this same chat:\n'}${gapLines.map((line, idx) => `${idx + 1}. ${line}`).join('\n')}`
+    );
+    parts.push(
+      'Answer directly and completely without repeating earlier disclaimers. Only pause to ask a question if missing details make an answer impossible.'
+    );
+    return parts.join('\n\n');
   }
 
   return [

@@ -164,7 +164,8 @@ test('Slice 2: Turn-1 Repo Map & Provider-Scaled Multi-Hop Exploration', async (
     const dispatched = await workerPromise;
     assert.strictEqual(askData.status, 'DONE');
     assert.strictEqual(askData.autoResolved.length, 3);
-    assert.ok(dispatched[0].question.includes('<repo_tree>'));
+    assert.ok(dispatched[0].question.includes('# Repo Tree'));
+    assert.strictEqual(dispatched[0].question.includes('<repo_tree>'), false, 'Gemini Turn-1 repo map must use Markdown # Repo Tree rather than XML <repo_tree>');
     assert.ok(dispatched[0].question.includes('src/core/repo-explorer.js'));
     assert.ok(dispatched[1].question.includes('outlineRepoFile'));
     assert.ok(dispatched[2].question.includes('packFullRepoForBudget'));

@@ -293,7 +293,8 @@ test('Slice 2: Prompt Contract, Auto-Hop Resolution & Same-Thread Resume', async
     const d1 = await r1.json();
     const dispatched1 = await w1;
 
-    assert.ok(dispatched1[0].question.includes('[Interactive Bridge Active:'));
+    assert.ok(dispatched1[0].question.includes('Answer directly using the context provided.'));
+    assert.strictEqual(dispatched1[0].question.includes('[Interactive Bridge Active:'), false, 'Gemini Turn-1 must use clean Markdown guidance rather than XML [Interactive Bridge Active:]');
     assert.strictEqual(d1.status, 'NEEDS_USER_INPUT');
 
     const w2 = runExtensionTurnLoop(TEST_PORT, (job) => ({
@@ -310,6 +311,7 @@ test('Slice 2: Prompt Contract, Auto-Hop Resolution & Same-Thread Resume', async
     const dispatched2 = await w2;
 
     assert.strictEqual(d2.status, 'DONE');
+    assert.ok(!dispatched2[0].question.includes('Answer directly using the context provided.'));
     assert.ok(!dispatched2[0].question.includes('[Interactive Bridge Active:'));
     assert.ok(dispatched2[0].question.includes('Use in-memory LRU.'));
 

@@ -643,7 +643,10 @@ test('Dynamic Prompting, Two-Way Clarity Loop, and Gemini/Claude Reliability', a
       /untrusted snippets/i,
       /prompt noise/i,
       /Interactive Two-Way Bridge/i,
-      /Consultation ID:/i
+      /Consultation ID:/i,
+      /Ground technical claims in verified files/i,
+      /request missing files before guessing/i,
+      /### Collaborative Context/i
     ];
 
     const compiledGemini = compilePeerPrompt({
@@ -678,7 +681,13 @@ test('Dynamic Prompting, Two-Way Clarity Loop, and Gemini/Claude Reliability', a
       provider: 'gemini'
     });
 
-    for (const sample of [INTERACTIVE_BRIDGE_HINT, GEMINI_INTERACTIVE_BRIDGE_HINT, compiledGemini, clarifiedGemini, followUpGemini, bridgedGemini]) {
+    const plainBridgedGemini = injectInteractiveBridgeHint('Explain daemon retries concisely.', {
+      turnIndex: 1,
+      provider: 'gemini'
+    });
+    assert.strictEqual(/\[Interactive Bridge Active|<status>|<need\b|<repo_tree\b/i.test(plainBridgedGemini), false, 'Plain Gemini prompts must never fall back to Claude XML bridge headers');
+
+    for (const sample of [INTERACTIVE_BRIDGE_HINT, GEMINI_INTERACTIVE_BRIDGE_HINT, compiledGemini, clarifiedGemini, followUpGemini, bridgedGemini, plainBridgedGemini]) {
       for (const re of forbiddenTriggers) {
         assert.strictEqual(re.test(sample), false, `Gemini/bridge text must not match ${re}: ${sample.slice(0, 120)}`);
       }
@@ -740,5 +749,26 @@ test('Dynamic Prompting, Two-Way Clarity Loop, and Gemini/Claude Reliability', a
     assert.strictEqual(res.turnsUsed, 2, 'Must stop after Turn 2 custom follow-up rather than repeating Turn-1 rubric in Turn 3');
     assert.ok(res.responseText.includes('Jitter Backoff'));
     assert.ok(res.responseText.includes('lease_token'));
+  });
+
+  await t.test('12. analyzePeerResponse catches Turn-1 file-refusal negations and buildReactiveFollowUpPrompt never echoes them', () => {
+    const refusal = 'I cannot inspect C:/Projects/bk from this environment, so I cannot ground a deterministic policy yet. Please share the relevant files.';
+    const analysis = analyzePeerResponse({
+      provider: 'gemini',
+      goal: 'Design retry queue policy',
+      responseText: refusal
+    });
+    assert.strictEqual(analysis.outcomeClass, 'INCOMPLETE_OR_SHALLOW');
+    assert.ok(analysis.reasons.includes('turn1_unhelpful_negation'));
+
+    const followUp = buildReactiveFollowUpPrompt({
+      provider: 'gemini',
+      previousResponse: refusal,
+      analysis,
+      goal: 'Design retry queue policy'
+    });
+    assert.strictEqual(followUp.includes('I cannot inspect'), false, 'Follow-up must never echo Turn-1 refusal into Prior Response Anchor');
+    assert.strictEqual(followUp.includes('# Prior Response Anchor'), false);
+    assert.ok(followUp.includes('Answer "Design retry queue policy" directly now'));
   });
 });

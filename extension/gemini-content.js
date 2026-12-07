@@ -445,12 +445,19 @@ function splitGeminiTaskAndBundle(promptText, maxBundleBytes = 150 * 1024) {
   const raw = String(promptText || '');
   const encoder = new TextEncoder();
 
-  // Extract inline Task / Goal first while moving heavy <context_data>/<files>/<full_repository> into context_bundle.md
+  // Extract inline Task / Goal first while moving heavy XML/Markdown reference blocks into context_bundle.md
   const heavyBlocks = [];
-  const strippedTask = raw.replace(/<(context_data|files|full_repository|clarification_context|repo_tree)>[\s\S]*?<\/\1>/gi, (match) => {
+  let strippedTask = raw.replace(/<(context_data|files|full_repository|clarification_context|repo_tree)>[\s\S]*?<\/\1>/gi, (match) => {
     heavyBlocks.push(match);
     return '';
-  }).trim();
+  });
+  strippedTask = strippedTask.replace(/^(?:# Reference Files[^\n]*\n|# Repo Tree\n```text[\s\S]*?```)[\s\S]*?(?=\n---\n|\n# Task\b|$)/gim, (match) => {
+    if (match.trim().length > 2000) {
+      heavyBlocks.push(match.trim());
+      return '';
+    }
+    return match;
+  }).replace(/^\s*---\s*/gm, '').trim();
 
   let inlinePrompt = strippedTask || 'Execute all instructions from the attached context_bundle.md file.';
   if (heavyBlocks.length > 0 || encoder.encode(raw).length >= LARGE_PAYLOAD_THRESHOLD_BYTES) {

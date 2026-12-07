@@ -137,9 +137,10 @@ test('Prompt Engineering Guards & Model-Aware Peer Compiler', async (t) => {
       }
     });
     assert.ok(
-      seenFullRepoPrompt.indexOf('<full_repository') < seenFullRepoPrompt.indexOf('Task:'),
+      seenFullRepoPrompt.indexOf('# Reference Files') < seenFullRepoPrompt.indexOf('# Task'),
       'Heavy repository context must precede Task (Lost in the Middle mitigation)'
     );
+    assert.strictEqual(/<full_repository\b/i.test(seenFullRepoPrompt), false, 'Gemini fullRepo prompt must use Markdown rather than XML <full_repository>');
 
     const dbPath = path.join(tmpRepo, 'test_api.db');
     initDatabase(dbPath);
@@ -276,6 +277,8 @@ test('Prompt Engineering Guards & Model-Aware Peer Compiler', async (t) => {
         }
       });
       assert.strictEqual(unrelatedPrompt.includes('Avoid quota fallback'), false);
+      assert.strictEqual(/<consultation\b/i.test(unrelatedPrompt), false, 'Gemini analysis with files must use pure Markdown rather than XML <consultation>');
+      assert.strictEqual(unrelatedPrompt.includes('CRITICAL: Echo pack_hash'), false, 'Gemini analysis prompt must not inject <result> pack_hash directives');
     } finally {
       closeDatabase();
       try { fs.rmSync(tmpRepo, { recursive: true, force: true }); } catch {}

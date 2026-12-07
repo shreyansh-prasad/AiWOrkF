@@ -257,11 +257,11 @@ function extractQueryTerms(question) {
  * @param {Object} context - Compiled context object
  * @returns {string} Formatted context
  */
-export function formatContext(context) {
+export function formatContext(context, { includeFiles = true, includePackDirective = true } = {}) {
   const sections = [];
 
   // Senior Rigor Pack Header
-  if (context.packHash) {
+  if (includePackDirective && context.packHash) {
     sections.push(
       `<!-- CONTEXT PACK: pack_hash="${context.packHash}" -->\n` +
       `> CRITICAL: Echo pack_hash="${context.packHash}" in your <result> block to certify context freshness.`
@@ -276,7 +276,7 @@ export function formatContext(context) {
     sections.push(`## Project: ${context.projectContext.name}\n${context.projectContext.description || ''}`);
   }
 
-  if (context.codeFiles && context.codeFiles.length > 0) {
+  if (includeFiles && context.codeFiles && context.codeFiles.length > 0) {
     const codeBlocks = context.codeFiles.map(f => `### File: ${f.path} (SHA: ${f.sha256.slice(0, 8)})\n\`\`\`\n${f.content}\n\`\`\``);
     sections.push(`## Code Files\n${codeBlocks.join('\n\n')}`);
   }

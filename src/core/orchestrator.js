@@ -793,10 +793,10 @@ export async function runTask(options = {}) {
   if (!resumeConsultationId && fullRepo) {
     const repoBundle = packFullRepoForBudget(repoRoot, { maxBytes: currentProvider === 'gemini' ? 140000 : 32000 });
     // Lost-in-the-middle & Gemini guidance: place heavy repository data FIRST before the task objective
-    compiledPrompt = injectInteractiveBridgeHint(
-      `<full_repository files="${repoBundle.files.length}">\n${repoBundle.bundle}\n</full_repository>\n\nTask: ${effectiveGoal}`,
-      { turnIndex: 1, noBridge }
-    );
+    const rawRepoPrompt = currentProvider === 'gemini'
+      ? `# Reference Files (${repoBundle.files.length})\n${repoBundle.bundle}\n\n---\n\n# Task\nBased on the repository files above, ${effectiveGoal}`
+      : `<full_repository files="${repoBundle.files.length}">\n${repoBundle.bundle}\n</full_repository>\n\nTask: ${effectiveGoal}`;
+    compiledPrompt = injectInteractiveBridgeHint(rawRepoPrompt, { turnIndex: 1, noBridge, provider: currentProvider });
   } else if (!resumeConsultationId && (files.length > 0 || mode === 'edit' || mode === 'propose')) {
     try { initDatabase(); } catch {}
     const ctx = await compileContext({
@@ -805,14 +805,27 @@ export async function runTask(options = {}) {
       filePaths: files,
       provider: currentProvider
     });
-    compiledPrompt = compileMasterEnvelope({
-      id: `cli_${Date.now().toString(36)}`,
-      mode: (mode === 'edit' || mode === 'propose') ? mode : 'analysis',
-      context: formatContext(ctx) || `Provider: ${currentProvider.toUpperCase()}`,
-      files: ctx.codeFiles,
-      goal: effectiveGoal,
-      doneWhen: deliverable
-    });
+    compiledPrompt = (currentProvider === 'gemini' && mode !== 'edit')
+      ? compilePeerPrompt({
+          id: `cli_${Date.now().toString(36)}`,
+          provider: 'gemini',
+          mode,
+          rawUserUtterance: rawUserPrompt,
+          goal: effectiveGoal,
+          context: formatContext(ctx, { includeFiles: false, includePackDirective: false }),
+          files: ctx.codeFiles,
+          constraints,
+          deliverable,
+          allowVerbatim: allowVerbatim || !rawUserPrompt
+        })
+      : compileMasterEnvelope({
+          id: `cli_${Date.now().toString(36)}`,
+          mode: (mode === 'edit' || mode === 'propose') ? mode : 'analysis',
+          context: formatContext(ctx, { includeFiles: false }) || `Provider: ${currentProvider.toUpperCase()}`,
+          files: ctx.codeFiles,
+          goal: effectiveGoal,
+          doneWhen: deliverable
+        });
   } else if (!resumeConsultationId && (goal || deliverable || (Array.isArray(constraints) && constraints.length > 0))) {
     compiledPrompt = compilePeerPrompt({
       id: `cli_${Date.now().toString(36)}`,
