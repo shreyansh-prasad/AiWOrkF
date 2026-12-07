@@ -65,7 +65,7 @@ var GEMINI_SELECTORS = {
     '.model-response-text',
     'div[class*="markdown"]'
   ],
-  thinkingContainers: 'model-thoughts, [data-test-id*="thought" i], .thoughts-container, .thinking-panel',
+  thinkingContainers: 'thinking-overlay, model-thoughts, [data-test-id*="thought" i], .thoughts-container, .thinking-panel',
   actionToolbar: 'message-actions, button[data-test-id="copy-button"], button[aria-label*="Good response" i], button[aria-label*="Bad response" i]',
   uploadSpinner: '[role="progressbar"], mat-progress-spinner, mat-spinner, .loading-spinner',
   attachmentChip: '[data-test-id*="file" i], .file-chip, .attachment-chip, [aria-label*="brain-context" i], [aria-label*="context_bundle" i]',
@@ -978,10 +978,12 @@ async function waitForGeminiResponse(initialCount, timeoutMs = 240000, expectedS
         remoteTrace(`Wait diag@${tagMs}s: vis=${document.visibilityState} resp=${responses.length}/${initialCount} respLens=[${respLens}] hasStarted=${hasStarted} stop=${Boolean(stopBtn)} send=${Boolean(sendBtn)} md=${mdCount} thought=${thoughtCount} ansNow=${Boolean(ansBtn)} lastLen=${lastText.length} raw=${JSON.stringify(rawPreview)} tail=${JSON.stringify(bodyTail)}`);
       }
       const isDictateVisible = Boolean(queryFirstVisible(['button[aria-label*="Dictate" i]', 'button[aria-label*="Microphone" i]']));
-      const isComposerIdle = Boolean((sendBtn && !sendBtn.disabled && sendBtn.getAttribute('aria-disabled') !== 'true') || isDictateVisible);
-      if (!stopBtn && !findAnswerNowBtn() && hasStarted && lastText.length === 0) {
+      const isSendEnabled = Boolean(sendBtn && !sendBtn.disabled && sendBtn.getAttribute('aria-disabled') !== 'true');
+      const isThinkingVisible = Boolean(queryFirstVisible(['thinking-overlay', 'model-thoughts', '[data-test-id*="thought" i]', '.thoughts-container', '.thinking-panel', 'mat-progress-spinner', 'mat-spinner', '[role="progressbar"]']));
+      const isComposerIdle = Boolean(isSendEnabled || (isDictateVisible && !isThinkingVisible && elapsedMs >= 65000));
+      if (!stopBtn && !findAnswerNowBtn() && !isThinkingVisible && hasStarted && lastText.length === 0) {
         if (!idleNoTextSince) idleNoTextSince = Date.now();
-        const idleThresholdMs = isComposerIdle ? 15000 : 28000;
+        const idleThresholdMs = isSendEnabled ? 15000 : (isComposerIdle ? 25000 : 45000);
         if (elapsedMs >= 20000 && Date.now() - idleNoTextSince >= idleThresholdMs) {
           idleNoTextSince = Date.now();
           const latestIdle = responses.length > initialCount ? responses[responses.length - 1] : null;
@@ -1264,8 +1266,9 @@ async function recoverAndRetryGeminiSend(editor, initialCount, opts = {}) {
 async function enableGeminiTemporaryChatIfNeeded(consultation) {
   const isContinue = !!(consultation.continueChat || (consultation.contextSnapshot && consultation.contextSnapshot.continueChat));
   const explicitEphemeral = consultation.ephemeral ?? (consultation.contextSnapshot && consultation.contextSnapshot.ephemeral);
-  // Save Gemini Neon chats in normal Gemini History by default unless ephemeral: true is explicitly requested
-  const shouldBeTemporary = !isContinue && (explicitEphemeral === true);
+  const isSensitive = Boolean(consultation.sensitive || (consultation.contextSnapshot && consultation.contextSnapshot.sensitive));
+  // Save Gemini Neon chats in normal Gemini History unless ephemeral or sensitive is enabled
+  const shouldBeTemporary = !isContinue && (explicitEphemeral === true || isSensitive);
 
   const tempBtn = Array.from(document.querySelectorAll(
     'button[aria-label*="Temporary chat" i], a[aria-label*="Temporary chat" i], [data-test-id*="temporary-chat" i], button[mattooltip*="Temporary chat" i]'
@@ -1332,7 +1335,7 @@ async function startFreshGeminiChatIfNeeded(consultation) {
       await sleep(200);
     }
   }
-  await enableGeminiTemporaryChatIfNeeded(consultation);
+  return await enableGeminiTemporaryChatIfNeeded(consultation);
 }
 
 function remoteTrace(msg) {
@@ -1419,10 +1422,21 @@ async function executeGeminiConsultation(consultation) {
         chatUrl: window.location.href
       };
     }
-    await startFreshGeminiChatIfNeeded(consultation);
+    const tempActive = await startFreshGeminiChatIfNeeded(consultation);
 
     const targetModel = consultation.modelPreference || 'Neon';
     const isContinue = !!(consultation.continueChat || (consultation.contextSnapshot && consultation.contextSnapshot.continueChat));
+    const explicitEphemeral = consultation.ephemeral ?? (consultation.contextSnapshot && consultation.contextSnapshot.ephemeral);
+    const isSensitive = Boolean(consultation.sensitive || (consultation.contextSnapshot && consultation.contextSnapshot.sensitive));
+    if ((explicitEphemeral === true || isSensitive) && !isContinue && !tempActive && isSensitive) {
+      remoteTrace('Sensitive consultation aborted (fail-closed): Gemini Temporary chat unavailable');
+      return {
+        success: false,
+        error: 'sensitive_temporary_chat_unavailable: Sensitive consultation refused because Gemini Temporary Chat could not be activated.',
+        errorClass: 'permanent',
+        chatUrl: window.location.href
+      };
+    }
     const modelCheck = await selectGeminiModel(targetModel, { allowModelFallback: targetModel !== 'Neon' });
     remoteTrace(`Model check result: ${JSON.stringify(modelCheck)}`);
     if (!modelCheck.success) {

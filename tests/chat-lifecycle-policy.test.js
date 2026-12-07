@@ -4,8 +4,9 @@ import fs from 'node:fs';
 import vm from 'node:vm';
 import path from 'node:path';
 import { initDatabase, closeDatabase } from '../src/storage/db.js';
-import { getActiveThread, recordThreadTurn, retireThread, decideChatLifecycle } from '../src/storage/threads.js';
+import { getActiveThread, getActiveWorkspaceThread, recordThreadTurn, retireThread, decideChatLifecycle, classifyEphemeralPolicy } from '../src/storage/threads.js';
 import { RemoteMCPServer } from '../src/mcp/remote-server.js';
+import { runTask, consultDual } from '../src/core/orchestrator.js';
 
 const TEST_DB = `test_chat_lifecycle_${Date.now()}.db`;
 const TEST_PORT = 4139;
@@ -28,7 +29,7 @@ test('Automatic NEW vs SAME Chat Lifecycle Policy', async (t) => {
     cleanupDb();
   });
 
-  await t.test('1. Standalone fresh ask defaults to NEW persistent/grouped chat unless smoke-test or explicit ephemeral', () => {
+  await t.test('1. Sweet-spot classification: stateless one-offs use Ephemeral/Incognito while grounded tasks persist', () => {
     const decision = decideChatLifecycle({
       provider: 'claude',
       mode: 'analysis'
@@ -36,8 +37,30 @@ test('Automatic NEW vs SAME Chat Lifecycle Policy', async (t) => {
     assert.strictEqual(decision.action, 'NEW');
     assert.strictEqual(decision.forceNewChat, true);
     assert.strictEqual(decision.continueChat, false);
-    assert.strictEqual(decision.ephemeral, false, 'Real analysis chats default to non-ephemeral so Claude groups into Antigravity & Gemini saves to History');
-    assert.strictEqual(decision.reason, 'fresh_task');
+    assert.strictEqual(decision.ephemeral, true, 'Stateless analysis without files/identity defaults to ephemeral Incognito/Temporary');
+    assert.strictEqual(decision.threadId, null);
+    assert.strictEqual(decision.reason, 'stateless_oneoff');
+
+    // Passing workspaceRoot alone (default repoRoot) must NOT bypass stateless_oneoff
+    const cwdOnly = decideChatLifecycle({
+      provider: 'gemini',
+      mode: 'analysis',
+      workspaceRoot: process.cwd(),
+      question: 'Explain the CAP theorem concisely.'
+    });
+    assert.strictEqual(cwdOnly.ephemeral, true);
+    assert.strictEqual(cwdOnly.reason, 'stateless_oneoff');
+
+    // Grounded codebase analysis persists in History / Antigravity group
+    const grounded = decideChatLifecycle({
+      provider: 'claude',
+      mode: 'analysis',
+      workspaceRoot: process.cwd(),
+      files: ['src/storage/threads.js'],
+      question: 'Audit chat lifecycle logic'
+    });
+    assert.strictEqual(grounded.ephemeral, false);
+    assert.strictEqual(grounded.reason, 'workspace_grounded');
 
     const smokeDecision = decideChatLifecycle({
       provider: 'claude',
@@ -45,19 +68,31 @@ test('Automatic NEW vs SAME Chat Lifecycle Policy', async (t) => {
       question: 'Reply with CLAUDE_OK and nothing else.'
     });
     assert.strictEqual(smokeDecision.ephemeral, true, 'Smoke tests default to ephemeral auto-cleanup');
+    assert.strictEqual(smokeDecision.reason, 'smoke_check');
 
     const explicitEphemeral = decideChatLifecycle({
       provider: 'gemini',
-      mode: 'analysis',
+      mode: 'edit',
       ephemeral: true
     });
     assert.strictEqual(explicitEphemeral.ephemeral, true, 'Explicit ephemeral=true still enables Temporary Chat');
+    assert.strictEqual(explicitEphemeral.reason, 'explicit_ephemeral');
+
+    const explicitPersist = decideChatLifecycle({
+      provider: 'gemini',
+      mode: 'analysis',
+      persist: true,
+      question: 'Save this brainstorming chat to history.'
+    });
+    assert.strictEqual(explicitPersist.ephemeral, false);
+    assert.strictEqual(explicitPersist.reason, 'explicit_persist');
 
     const persistentEdit = decideChatLifecycle({
       provider: 'claude',
       mode: 'edit'
     });
     assert.strictEqual(persistentEdit.ephemeral, false, 'Edit mode must remain persistent for resume/apply');
+    assert.strictEqual(persistentEdit.reason, 'continuity_mode');
   });
 
   await t.test('2. Bound sessionKey reuses SAME chat while fresh, and resets to NEW on TTL, turn cap, or mode/error shift', () => {
@@ -126,7 +161,7 @@ test('Automatic NEW vs SAME Chat Lifecycle Policy', async (t) => {
 
     const worker = (async () => {
       let count = 0;
-      while (count < 3 && !controller.signal.aborted) {
+      while (count < 4 && !controller.signal.aborted) {
         const pRes = await fetch(`http://127.0.0.1:${TEST_PORT}/api/pending`);
         const pData = await pRes.json();
         if (!pData.pending || !pData.consultation) {
@@ -170,12 +205,21 @@ test('Automatic NEW vs SAME Chat Lifecycle Policy', async (t) => {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ question: 'Follow-up on task A', provider: 'gemini', sessionKey: 'sess_alpha', noBridge: true })
       });
-      // Call 3: standalone no sessionKey & no forceNewChat -> MUST start NEW chat!
-      await fetch(`http://127.0.0.1:${TEST_PORT}/api/ask`, {
+      // Call 3: standalone stateless one-off (no sessionKey, no files, no persist) -> NEW ephemeral Temporary chat!
+      const res3 = await fetch(`http://127.0.0.1:${TEST_PORT}/api/ask`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ question: 'Standalone unrelated task B', provider: 'gemini', noBridge: true })
       });
+      const json3 = await res3.json();
+
+      // Call 4: codebase/file-grounded analysis (files attached) -> NEW persistent History chat!
+      const res4 = await fetch(`http://127.0.0.1:${TEST_PORT}/api/ask`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ question: 'Inspect auth boundary in src/mcp/auth.js', provider: 'gemini', files: ['src/mcp/auth.js'], noBridge: true })
+      });
+      const json4 = await res4.json();
 
       await worker;
       assert.strictEqual(dispatched[0].forceNewChat, true);
@@ -189,7 +233,14 @@ test('Automatic NEW vs SAME Chat Lifecycle Policy', async (t) => {
 
       assert.strictEqual(dispatched[2].forceNewChat, true, 'Standalone fresh task without --new must start NEW chat');
       assert.strictEqual(dispatched[2].continueChat, false);
-      assert.strictEqual(dispatched[2].ephemeral, false, 'Standalone Gemini task saves in History by default so user can see Neon chats');
+      assert.strictEqual(dispatched[2].ephemeral, true, 'Stateless one-off Gemini query uses Temporary Chat via sweet-spot policy');
+      assert.strictEqual(json3.ephemeral, true);
+      assert.strictEqual(json3.lifecycleReason, 'stateless_oneoff');
+
+      assert.strictEqual(dispatched[3].forceNewChat, true);
+      assert.strictEqual(dispatched[3].ephemeral, false, 'File-grounded Gemini analysis saves in History so user can revisit it');
+      assert.strictEqual(json4.ephemeral, false);
+      assert.strictEqual(json4.lifecycleReason, 'workspace_grounded');
     } finally {
       controller.abort();
       await server.stop();
@@ -271,5 +322,203 @@ test('Automatic NEW vs SAME Chat Lifecycle Policy', async (t) => {
     assert.strictEqual(ctx.isExactNeonLabel('GeminiNeon\nThinking level', 'Neon'), true);
     assert.strictEqual(ctx.isExactNeonLabel('GeminiFast', 'Fast'), true);
     assert.strictEqual(ctx.isExactNeonLabel('GeminiThinking', 'Neon'), false);
+  });
+
+  await t.test('6. Sweet-spot policy guards sensitive inputs, fanout races, verifier isolation, non-pollution, auto-seed resume, and extension fail-closed checks', async () => {
+    // P0: Sensitive override + conflict checks
+    const sens = classifyEphemeralPolicy({ sensitive: true, mode: 'edit', files: ['src/auth.js'] });
+    assert.strictEqual(sens.ephemeral, true);
+    assert.strictEqual(sens.sensitive, true);
+    assert.strictEqual(sens.reason, 'sensitive_guard');
+
+    const envSens = classifyEphemeralPolicy({ files: ['.env.production'], question: 'Check settings' });
+    assert.strictEqual(envSens.ephemeral, true);
+    assert.strictEqual(envSens.sensitive, true);
+    assert.strictEqual(envSens.reason, 'sensitive_guard');
+
+    assert.throws(() => classifyEphemeralPolicy({ ephemeral: true, persist: true }), /Conflicting lifecycle flags/);
+    assert.throws(() => classifyEphemeralPolicy({ sensitive: true, persist: true }), /Conflicting lifecycle flags/);
+
+    // P2 & P3: Fanout & Verifier vs Gated Verifier
+    assert.deepStrictEqual(
+      classifyEphemeralPolicy({ parallel: true, files: ['src/a.js'] }),
+      { ephemeral: true, sensitive: false, reason: 'fanout_branch' }
+    );
+    assert.deepStrictEqual(
+      classifyEphemeralPolicy({ parallelHypotheses: true, mode: 'edit' }),
+      { ephemeral: true, sensitive: false, reason: 'fanout_branch' }
+    );
+    assert.deepStrictEqual(
+      classifyEphemeralPolicy({ role: 'verifier', mode: 'review', files: ['src/a.js'] }),
+      { ephemeral: true, sensitive: false, reason: 'adhoc_blind_review' }
+    );
+    assert.deepStrictEqual(
+      classifyEphemeralPolicy({ role: 'verifier', mode: 'review', sessionKey: 'gate_1', files: ['src/a.js'] }),
+      { ephemeral: false, sensitive: false, reason: 'gated_verifier' }
+    );
+
+    // Non-pollution: ephemeral / sensitive calls inside a workspace must NEVER retire or overwrite active workspace thread
+    const wsPath = path.resolve('C:/Projects/bk');
+    const authorId = `claude:ws_test_${Date.now()}`;
+    recordThreadTurn(authorId, 'task_ws', 'https://claude.ai/chat/active-author-uuid', {
+      provider: 'claude',
+      workspace: wsPath,
+      role: 'author',
+      mode: 'edit'
+    });
+    const oneOffInsideWs = decideChatLifecycle({
+      provider: 'claude',
+      mode: 'analysis',
+      workspaceRoot: wsPath,
+      forceNewChat: true,
+      question: 'Explain event sourcing vs CQRS'
+    });
+    assert.strictEqual(oneOffInsideWs.ephemeral, true);
+    assert.strictEqual(oneOffInsideWs.threadId, null);
+    assert.strictEqual(oneOffInsideWs.reason, 'stateless_oneoff');
+    const stillActive = getActiveWorkspaceThread('claude', wsPath, 'author');
+    assert.ok(stillActive && stillActive.chat_url === 'https://claude.ai/chat/active-author-uuid', 'Active author thread must remain untouched after stateless one-off');
+
+    // Orchestrator passthrough: omits forced ephemeral=false & propagates files in consultDual
+    const capturedCalls = [];
+    await runTask({
+      question: 'Explain event sourcing cleanly',
+      provider: 'gemini',
+      noBridge: true,
+      noAutoStart: true,
+      dynamicPrompting: false,
+      ensureDaemonFn: async () => ({ running: true }),
+      askFn: async (payload) => {
+        capturedCalls.push(payload);
+        return { success: true, provider: 'gemini', consultationId: 'c_orch_1', responseText: 'Clear concise explanation of event sourcing.' };
+      }
+    });
+    assert.strictEqual(capturedCalls[0].ephemeral, undefined, 'runTask must let server sweet-spot classify when ephemeral is unset');
+
+    const dualCalls = [];
+    await consultDual({
+      question: 'Review package scripts',
+      provider: 'claude',
+      dual: false,
+      files: ['package.json'],
+      noBridge: true,
+      noAutoStart: true,
+      dynamicPrompting: false,
+      ensureDaemonFn: async () => ({ running: true }),
+      askFn: async (payload) => {
+        dualCalls.push(payload);
+        return { success: true, provider: 'claude', consultationId: 'c_dual_1', responseText: 'Scripts reviewed cleanly.' };
+      }
+    });
+    assert.strictEqual(dualCalls[0].ephemeral, undefined);
+    assert.deepStrictEqual(dualCalls[0].files, ['package.json']);
+    assert.strictEqual(dualCalls[0].filesTouched, 1);
+    assert.ok(dualCalls[0].question.includes('"private": true') || dualCalls[0].question.includes('package.json'), 'consultDual should attach explicit file contents when files[] is passed');
+
+    // HTTP 400 on lifecycle conflict + auto_seed_after_ephemeral on /api/ask
+    const conflictPort = 4149;
+    const srv = new RemoteMCPServer({ port: conflictPort });
+    await srv.start();
+    try {
+      const badRes = await fetch(`http://127.0.0.1:${conflictPort}/api/ask`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ question: 'Conflict test', provider: 'claude', ephemeral: true, persist: true })
+      });
+      assert.strictEqual(badRes.status, 400);
+      const badJson = await badRes.json();
+      assert.strictEqual(badJson.code, 'LIFECYCLE_CONFLICT');
+
+      // Seed an ephemeral consultation in SQLite and verify --resume upgrades cleanly to fresh persistent auto-seed
+      const controller = new AbortController();
+      const dispatched = [];
+      const worker = (async () => {
+        while (!controller.signal.aborted) {
+          try {
+            const p = await fetch(`http://127.0.0.1:${conflictPort}/api/pending`, { signal: controller.signal });
+            const d = await p.json();
+            if (d.pending && d.consultation) {
+              const item = d.consultation;
+              dispatched.push(item);
+              await fetch(`http://127.0.0.1:${conflictPort}/api/claim`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ consultationId: item.id, agentName: 'policy_worker_6' })
+              });
+              await fetch(`http://127.0.0.1:${conflictPort}/api/respond`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  consultationId: item.id,
+                  responseText: `Answer for ${item.id}: ephemeral summary point A.`,
+                  metadata: { provider: item.provider, chatUrl: item.ephemeral ? null : 'https://gemini.google.com/app/persistent_seed_1' }
+                })
+              });
+            }
+          } catch {}
+          await new Promise(r => setTimeout(r, 40));
+        }
+      })();
+
+      try {
+        const ephRes = await fetch(`http://127.0.0.1:${conflictPort}/api/ask`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ question: 'One-off ephemeral starter', provider: 'gemini', noBridge: true })
+        });
+        const ephJson = await ephRes.json();
+        assert.strictEqual(ephJson.ephemeral, true);
+
+        const resumedRes = await fetch(`http://127.0.0.1:${conflictPort}/api/ask`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ question: 'Now turn this into persistent implementation notes', provider: 'gemini', resumeConsultationId: ephJson.consultationId, noBridge: true })
+        });
+        const resumedJson = await resumedRes.json();
+        assert.strictEqual(resumedJson.ephemeral, false);
+        assert.strictEqual(resumedJson.lifecycleReason, 'auto_seed_after_ephemeral');
+        assert.strictEqual(dispatched[1].forceNewChat, true);
+        assert.strictEqual(dispatched[1].continueChat, false);
+        assert.strictEqual(dispatched[1].ephemeral, false);
+        assert.ok(dispatched[1].question.includes('Prior response summary:') && dispatched[1].question.includes('ephemeral summary point A'), 'Resuming an un-reopenable ephemeral turn must auto-seed prior summary into fresh persistent chat');
+      } finally {
+        controller.abort();
+        await worker;
+      }
+    } finally {
+      await srv.stop();
+    }
+
+    // Extension fail-closed sensitive enforcement when Temporary chat button is absent
+    const gemCode = fs.readFileSync(path.resolve('extension/gemini-content.js'), 'utf-8');
+    const gemCtx = vm.createContext({
+      window: { location: { href: 'https://gemini.google.com/app', pathname: '/app' }, addEventListener() {} },
+      document: {
+        body: { innerText: '' },
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        createElement: () => ({ style: {} }),
+        head: { appendChild() {} }
+      },
+      chrome: {
+        runtime: { connect: () => ({ onDisconnect: { addListener() {} } }), onMessage: { addListener() {} }, sendMessage() {} },
+        storage: { local: { get: (_k, cb) => cb && cb({}), set() {} } }
+      },
+      MutationObserver: class { observe() {} disconnect() {} },
+      console: { log() {}, warn() {}, error() {} },
+      setTimeout, clearTimeout, setInterval: () => 1, clearInterval: () => {},
+      globalThis: {}
+    });
+    gemCtx.globalThis = gemCtx;
+    vm.runInContext(gemCode, gemCtx);
+    const abortGem = await gemCtx.executeGeminiConsultation({
+      id: 'c_sens_gem',
+      question: 'Audit secret key handling',
+      ephemeral: true,
+      sensitive: true
+    });
+    assert.strictEqual(abortGem.success, false);
+    assert.strictEqual(abortGem.errorClass, 'permanent');
+    assert.match(abortGem.error, /sensitive_temporary_chat_unavailable/);
   });
 });

@@ -762,7 +762,7 @@ async function handleConsultation(consultation) {
       attemptCounts.delete(consultation.id);
       lane.cooldownUntil = 0;
       console.log(`[AI Brain Bridge] [${provider}] responded! Submitting to AI Brain...`);
-      await safeFetchJson(`${BRAIN_API_BASE}/api/respond`, {
+      const respondRes = await safeFetchJson(`${BRAIN_API_BASE}/api/respond`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -790,7 +790,7 @@ async function handleConsultation(consultation) {
       });
 
       const shouldCleanupEphemeral = Boolean(consultation.ephemeral === true || isSmokeTestConsultation(consultation));
-      if (shouldCleanupEphemeral) {
+      if (shouldCleanupEphemeral && respondRes && respondRes.success !== false && !respondRes.deferCleanup) {
         remoteBgTrace(`[${provider}] Cleaning up ephemeral chat tab ${providerTab.id}`);
         sendTabMessageSafe(providerTab.id, { type: 'CLEANUP_EPHEMERAL', chatUrl: result.chatUrl }, 3000).catch(() => {});
       }

@@ -455,7 +455,7 @@ export class RemoteMCPServer {
                 setProviderLaneState(snapProvider, { state: 'READY', cooldownUntil: null, lastError: null });
                 const rawThread = metadata?.threadId || snapshot?.threadId || rowObj.task_id || rowObj.id;
                 const threadId = rawThread && String(rawThread).includes(':') ? rawThread : `${snapProvider}:${rawThread}`;
-                if (rawThread && metadata?.chatUrl) {
+                if (!snapshot?.ephemeral && rawThread && metadata?.chatUrl) {
                   recordThreadTurn(threadId, rowObj.task_id, metadata.chatUrl, {
                     provider: snapProvider,
                     workspace: snapshot?.workspaceRoot || null,
@@ -476,8 +476,20 @@ export class RemoteMCPServer {
                 return;
               }
               persistSuccessMetadata(updated);
+              let deferCleanup = false;
+              if (snapshot?.ephemeral && Number(snapshot?.remainingAutoHops || 0) > 0) {
+                try {
+                  const clar = extractClarificationRequest(responseText);
+                  deferCleanup = Boolean(
+                    clar.needsClarification &&
+                    clar.kind !== 'PROPOSAL' &&
+                    clar.userQuestions.length === 0 &&
+                    clar.codeQuestions.length > 0
+                  );
+                } catch {}
+              }
 
-              sendJson(200, { success: true, consultation: updated });
+              sendJson(200, { success: true, deferCleanup, consultation: updated });
               return;
             }
 
@@ -600,6 +612,12 @@ export class RemoteMCPServer {
                 includeTree = null,
                 persist = false,
                 ephemeral = null,
+                sensitive = false,
+                parallel = false,
+                parallelHypotheses = false,
+                files = [],
+                filesTouched = 0,
+                fullRepo = false,
                 rawUserPrompt = '',
                 allowVerbatim = false,
                 repoRoot = process.cwd()
@@ -743,6 +761,7 @@ export class RemoteMCPServer {
               let effectiveForceNewChat = true;
               let effectiveContinueChat = false;
               let effectiveEphemeral = false;
+              let effectiveSensitive = Boolean(sensitive);
               let chatAction = 'NEW';
               let chatActionReason = 'fresh_task';
               let skipCache = !!resumeConsultationId || resolvedMode === 'propose';
@@ -763,19 +782,33 @@ export class RemoteMCPServer {
                 activeThreadId = parentMeta.threadId || parentSnap.threadId || `${normProvider}:${parentRow.id}`;
                 const storedThread = getActiveThread(activeThreadId);
                 activeChatUrl = parentMeta.chatUrl || storedThread?.chat_url || parentSnap.chatUrl || null;
-                effectiveForceNewChat = false;
-                effectiveContinueChat = true;
-                chatAction = 'SAME';
-                chatActionReason = 'explicit_resume';
+                const isDeadEphemeralSource = Boolean(parentSnap.ephemeral) && (!activeChatUrl || /incognito/i.test(activeChatUrl));
+                if (isDeadEphemeralSource) {
+                  activeChatUrl = null;
+                  effectiveForceNewChat = true;
+                  effectiveContinueChat = false;
+                  chatAction = 'NEW';
+                  chatActionReason = 'auto_seed_after_ephemeral';
+                } else {
+                  effectiveForceNewChat = false;
+                  effectiveContinueChat = true;
+                  chatAction = 'SAME';
+                  chatActionReason = 'explicit_resume';
+                }
                 skipCache = true;
 
-                if (!question.includes('<clarification_reply') && !question.includes('<consultation') && !question.includes('# Prior Response Anchor')) {
+                const seededQuestion = isDeadEphemeralSource && parentRow.response_text
+                  ? `Prior response summary:\n${String(parentRow.response_text).slice(0, 4000)}\n\nFollow-up:\n${question}`
+                  : question;
+                if (!seededQuestion.includes('<clarification_reply') && !seededQuestion.includes('<consultation') && !seededQuestion.includes('# Prior Response Anchor')) {
                   currentQuestion = compileClarificationReply({
                     consultationId: resumeConsultationId,
-                    userReply: question,
+                    userReply: seededQuestion,
                     resumeMode: resolvedMode,
                     provider: normProvider
                   });
+                } else {
+                  currentQuestion = seededQuestion;
                 }
                 const parentIdealEffort = effort
                   ? String(effort).toLowerCase()
@@ -792,41 +825,55 @@ export class RemoteMCPServer {
                   });
                 }
               } else {
-                const lifecycle = decideChatLifecycle({
-                  forceNewChat: Boolean(forceNewChat || quotaPlan?.recommendNewChat),
-                  chatUrl: activeChatUrl,
-                  threadId: activeThreadId,
-                  sessionKey,
-                  taskId,
-                  provider: normProvider,
-                  mode: resolvedMode,
-                  role,
-                  model: modelPreference,
-                  workspaceRoot: workspaceRoot || null,
-                  coalesce: Boolean(coalesce),
-                  title: data.title || '',
-                  question,
-                  previousMode,
-                  ephemeral,
-                  persist: Boolean(persist),
-                  idleTtlSec: effectiveIdleTtl,
-                  maxTurns: maxThreadTurns
-                });
-                activeThreadId = lifecycle.threadId || activeThreadId;
+                const cleanQuestionForFileCheck = String(question || '').replace(/\b(?:node|next|nuxt|react|vue|angular|express|three|electron|backbone)\.js\b/gi, '');
+                const wantTree = includeTree === true
+                  || (includeTree !== false && (resolvedMode === 'edit' || /\b(?:repo-explorer|codebase|outline|src\/|extension\/|tests\/)\b/i.test(cleanQuestionForFileCheck) || /(?:[\\/][\w.-]+|[a-z0-9_.-]+\.(?:js|mjs|cjs|ts|tsx|jsx|py|sql|json))\b/i.test(cleanQuestionForFileCheck)));
+                let lifecycle;
+                try {
+                  lifecycle = decideChatLifecycle({
+                    forceNewChat: Boolean(forceNewChat || quotaPlan?.recommendNewChat),
+                    chatUrl: activeChatUrl,
+                    threadId: activeThreadId,
+                    sessionKey,
+                    taskId,
+                    provider: normProvider,
+                    mode: resolvedMode,
+                    role,
+                    model: modelPreference,
+                    workspaceRoot: workspaceRoot || null,
+                    files,
+                    filesTouched,
+                    fullRepo: Boolean(fullRepo),
+                    includeTree: wantTree,
+                    parallel: Boolean(parallel),
+                    parallelHypotheses: Boolean(parallelHypotheses),
+                    sensitive: Boolean(sensitive),
+                    coalesce: Boolean(coalesce),
+                    title: data.title || '',
+                    question,
+                    previousMode,
+                    ephemeral,
+                    persist: Boolean(persist),
+                    idleTtlSec: effectiveIdleTtl,
+                    maxTurns: maxThreadTurns
+                  });
+                } catch (lcErr) {
+                  sendJson(400, { success: false, code: 'LIFECYCLE_CONFLICT', error: lcErr.message });
+                  return;
+                }
+                activeThreadId = lifecycle.threadId || null;
                 activeChatUrl = lifecycle.chatUrl || activeChatUrl;
                 effectiveForceNewChat = lifecycle.forceNewChat;
                 effectiveContinueChat = lifecycle.continueChat;
                 effectiveEphemeral = Boolean(lifecycle.ephemeral);
+                effectiveSensitive = Boolean(lifecycle.sensitive || sensitive);
                 chatAction = lifecycle.action;
                 chatActionReason = lifecycle.reason;
 
-                const existingThread = activeThreadId ? getActiveThread(activeThreadId) : null;
+                const existingThread = (!effectiveEphemeral && activeThreadId) ? getActiveThread(activeThreadId) : null;
                 const turnIndex = (effectiveContinueChat && existingThread?.chat_url)
                   ? (existingThread.turn_count || 1) + 1
                   : 1;
-                const cleanQuestionForFileCheck = String(question || '').replace(/\b(?:node|next|nuxt|react|vue|angular|express|three|electron|backbone)\.js\b/gi, '');
-                const wantTree = includeTree === true
-                  || (includeTree !== false && (resolvedMode === 'edit' || /\b(?:repo-explorer|codebase|outline|src\/|extension\/|tests\/)\b/i.test(cleanQuestionForFileCheck) || /(?:[\\/][\w.-]+|[a-z0-9_.-]+\.(?:js|mjs|cjs|ts|tsx|jsx|py|sql|json))\b/i.test(cleanQuestionForFileCheck)));
                 const repoTree = (!noBridge && turnIndex === 1 && wantTree)
                   ? formatRepoTree(repoRoot, { maxEntries: normProvider === 'gemini' ? 250 : 120 })
                   : '';
@@ -909,7 +956,7 @@ export class RemoteMCPServer {
               const releaseSessionLock = activeThreadId ? await this.acquireSessionLock(activeThreadId) : null;
               try {
                 // Re-check thread state inside lock in case a concurrent turn on same sessionKey just bound chatUrl
-                if (!resumeConsultationId && !forceNewChat && activeThreadId && effectiveForceNewChat) {
+                if (!effectiveEphemeral && !resumeConsultationId && !forceNewChat && activeThreadId && effectiveForceNewChat) {
                   const lockedLifecycle = decideChatLifecycle({
                     forceNewChat: false,
                     threadId: activeThreadId,
@@ -920,6 +967,12 @@ export class RemoteMCPServer {
                     role,
                     model: modelPreference,
                     workspaceRoot: workspaceRoot || null,
+                    files,
+                    filesTouched,
+                    fullRepo: Boolean(fullRepo),
+                    parallel: Boolean(parallel),
+                    parallelHypotheses: Boolean(parallelHypotheses),
+                    sensitive: effectiveSensitive,
                     coalesce: Boolean(coalesce),
                     previousMode,
                     ephemeral,
@@ -955,6 +1008,9 @@ export class RemoteMCPServer {
                     forceNewChat: effectiveForceNewChat,
                     continueChat: effectiveContinueChat,
                     ephemeral: effectiveEphemeral,
+                    sensitive: effectiveSensitive,
+                    lifecycleReason: chatActionReason,
+                    remainingAutoHops: Math.max(0, safeMaxHops - hop),
                     reasoningEffort: resolvedEffort,
                     modelPreference: resolvedModel,
                     recommendAccountRotation: Boolean(quotaPlan?.recommendAccountRotation),
@@ -1121,6 +1177,8 @@ export class RemoteMCPServer {
                   chatAction,
                   chatActionReason,
                   ephemeral: effectiveEphemeral,
+                  sensitive: effectiveSensitive,
+                  lifecycleReason: chatActionReason,
                   needsClarification: false,
                   autoResolved,
                   provider: normProvider,
@@ -1478,16 +1536,16 @@ export class RemoteMCPServer {
           : `Sonnet 5.5 ${reasoningEffort.charAt(0).toUpperCase() + reasoningEffort.slice(1)}`);
 
     // Isolate thread URL tracking per provider so Gemini (/app) and Claude (/chat) never cross
-    const rawThread = contextSnapshot?.threadId || full.task_id || full.id;
-    const threadId = rawThread.startsWith(`${provider}:`) ? rawThread : `${provider}:${rawThread}`;
-    const activeThread = getActiveThread(threadId);
+    const rawThread = contextSnapshot?.ephemeral ? null : (contextSnapshot?.threadId || full.task_id || full.id);
+    const threadId = rawThread ? (rawThread.startsWith(`${provider}:`) ? rawThread : `${provider}:${rawThread}`) : null;
+    const activeThread = threadId ? getActiveThread(threadId) : null;
 
     let continueChat = false;
     let forceNewChat = false;
     let chatUrl = null;
     let turnIndex = 1;
 
-    if (contextSnapshot?.forceNewChat) {
+    if (contextSnapshot?.forceNewChat || (contextSnapshot?.ephemeral && !contextSnapshot?.continueChat)) {
       forceNewChat = true;
       continueChat = false;
     } else if (contextSnapshot?.continueChat || activeThread?.chat_url) {
@@ -1513,7 +1571,9 @@ export class RemoteMCPServer {
       continueChat,
       ephemeral: contextSnapshot?.ephemeral !== undefined
         ? Boolean(contextSnapshot.ephemeral)
-        : (!continueChat && (contextSnapshot?.mode || 'analysis') === 'analysis'),
+        : false,
+      sensitive: Boolean(contextSnapshot?.sensitive),
+      lifecycleReason: contextSnapshot?.lifecycleReason || null,
       chatUrl,
       turnIndex,
       rawPrompt: contextSnapshot?.rawPrompt,

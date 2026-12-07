@@ -27,6 +27,7 @@ const rawUserArg = args.find(a => a.startsWith('--raw-user='));
 const allowVerbatim = args.includes('--allow-verbatim');
 const persistChat = args.includes('--persist');
 const ephemeralChat = args.includes('--ephemeral');
+const sensitiveChat = args.includes('--sensitive');
 const withTree = args.includes('--with-tree');
 const interactiveMode = args.includes('--interactive');
 const maxTurnsArg = args.find(a => a.startsWith('--max-turns='));
@@ -96,6 +97,7 @@ try {
       forceEffort,
       persist: persistChat,
       ephemeral: ephemeralChat ? true : (persistChat ? false : undefined),
+      sensitive: sensitiveChat,
       maxAutoHops,
       noBridge,
       noAutoStart
@@ -127,6 +129,7 @@ try {
       forceEffort,
       persist: persistChat,
       ephemeral: ephemeralChat ? true : (persistChat ? false : undefined),
+      sensitive: sensitiveChat,
       noAutoStart,
       askFn: (payload) => askDaemonHttp(payload)
     });
@@ -168,6 +171,7 @@ try {
     sessionKey,
     persist: persistChat,
     ephemeral: ephemeralChat ? true : (persistChat ? false : undefined),
+    sensitive: sensitiveChat,
     includeTree: withTree,
     parallel: shouldParallel,
     maxAutoHops,

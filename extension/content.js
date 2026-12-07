@@ -1005,9 +1005,19 @@ async function executeConsultation(consultation) {
     await waitForCondition(() => !window.location.pathname.startsWith('/chat/') || getAssistantMessages().length === 0, 3000, 50);
     await sleep(400);
   }
-  if (isEphemeral && !isContinue) {
-    await enableClaudeIncognitoIfNeeded();
-  } else if (!isEphemeral) {
+  const isSensitive = Boolean(consultation.sensitive || (consultation.contextSnapshot && consultation.contextSnapshot.sensitive));
+  if ((isEphemeral || isSensitive) && !isContinue) {
+    const incogOk = await enableClaudeIncognitoIfNeeded();
+    if (!incogOk && isSensitive) {
+      activeExecutionState.status = 'idle';
+      return {
+        success: false,
+        error: 'sensitive_incognito_unavailable: Sensitive consultation refused because Claude Incognito mode could not be activated.',
+        errorClass: 'permanent',
+        chatUrl: window.location.href
+      };
+    }
+  } else if (!isEphemeral && !isSensitive) {
     await disableClaudeIncognitoIfNeeded();
   }
 

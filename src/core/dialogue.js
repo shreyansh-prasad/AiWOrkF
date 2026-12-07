@@ -505,6 +505,7 @@ export async function runInteractiveDialogue(options = {}) {
   const turns = [];
   const seenFollowUpHashes = new Set();
   let lastConsultationId = resumeConsultationId || null;
+  let lastWasEphemeral = false;
   let lastThreadId = null;
   let lastChatUrl = null;
   let combinedResponseText = '';
@@ -514,18 +515,26 @@ export async function runInteractiveDialogue(options = {}) {
   for (let turnIdx = 1; turnIdx <= safeMaxTurns; turnIdx++) {
     let outcome;
     try {
+      const canResumeSame = turnIdx === 1
+        ? Boolean(resumeConsultationId)
+        : (!lastWasEphemeral && Boolean(lastConsultationId));
+      const dispatchedPrompt = (turnIdx > 1 && lastWasEphemeral && combinedResponseText)
+        ? `${currentPrompt}\n\n[Prior response]:\n${combinedResponseText.slice(0, 2000)}`
+        : currentPrompt;
       outcome = await askFn({
-        question: currentPrompt,
+        question: dispatchedPrompt,
         provider: normProv,
         mode,
         rawUserPrompt: rawUserPrompt || undefined,
         allowVerbatim,
-        forceNewChat: turnIdx === 1 ? Boolean(forceNewChat && !resumeConsultationId) : false,
-        resumeConsultationId: turnIdx === 1 ? resumeConsultationId : lastConsultationId,
+        forceNewChat: turnIdx === 1 ? Boolean(forceNewChat && !resumeConsultationId) : !canResumeSame,
+        resumeConsultationId: turnIdx === 1 ? resumeConsultationId : (canResumeSame ? lastConsultationId : undefined),
         sessionKey: sessionKey || undefined,
+        sensitive: Boolean(options.sensitive),
         persist,
         ephemeral,
         repoRoot,
+        files,
         filesTouched: files.length,
         effort: effort ? String(effort).toLowerCase() : undefined,
         forceEffort: Boolean(forceEffort),
@@ -559,6 +568,7 @@ export async function runInteractiveDialogue(options = {}) {
     }
 
     lastConsultationId = outcome?.consultationId || lastConsultationId;
+    lastWasEphemeral = Boolean(outcome?.ephemeral);
     lastThreadId = outcome?.threadId || lastThreadId;
     lastChatUrl = outcome?.chatUrl || lastChatUrl;
 

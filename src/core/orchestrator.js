@@ -136,6 +136,22 @@ export async function askDaemonHttp(payload, { daemonPort = Number(process.env.A
   });
 }
 
+function buildExplicitFileEntries(repoRoot, filePaths = [], maxBytes = 32000) {
+  const out = [];
+  let used = 0;
+  for (const rel of (filePaths || [])) {
+    try {
+      const abs = path.resolve(repoRoot, rel);
+      if (!fs.existsSync(abs)) continue;
+      const content = fs.readFileSync(abs, 'utf-8').slice(0, 8000);
+      if (used + content.length > maxBytes && out.length > 0) break;
+      out.push({ path: rel, content });
+      used += content.length;
+    } catch {}
+  }
+  return out;
+}
+
 function buildEditedFileSnippets(repoRoot, filePaths = [], maxBytes = 8192) {
   const parts = [];
   let used = 0;
@@ -282,10 +298,15 @@ export async function runParallelHypotheses(options = {}) {
         question: spec.instruction,
         provider: spec.provider,
         mode: 'edit',
+        parallelHypotheses: true,
+        sensitive: Boolean(options.sensitive),
+        persist: Boolean(options.persist),
+        ephemeral: options.ephemeral !== undefined ? options.ephemeral : undefined,
         forceNewChat: true,
         noBridge: true,
         includeTree: false,
         repoRoot,
+        files,
         filesTouched: files.length || 1,
         modelPreference: spec.provider === 'gemini' ? 'Neon' : undefined
       });
@@ -437,7 +458,9 @@ export async function consultDual(options = {}) {
   const settled = await Promise.allSettled(providers.map(async (prov) => {
     const compiledFiles = fullRepo
       ? packFullRepoForBudget(repoRoot, { maxBytes: prov === 'gemini' ? 140000 : 32000 }).files.map(f => ({ path: f.path, content: f.content || '' }))
-      : [];
+      : (Array.isArray(files) && files.length > 0
+          ? buildExplicitFileEntries(repoRoot, files, prov === 'gemini' ? 64000 : 32000)
+          : []);
     let promptText = compilePeerPrompt({
       id: `dual_${prov}_${Date.now().toString(36)}`,
       provider: prov,
@@ -491,8 +514,12 @@ export async function consultDual(options = {}) {
       forceNewChat: Boolean(forceNewChat),
       sessionKey: sessionKey || undefined,
       workspaceRoot: repoRoot || undefined,
+      files,
+      filesTouched: files.length,
+      parallel: Boolean(options.parallel),
+      sensitive: Boolean(options.sensitive),
       persist,
-      ephemeral: ephemeral !== undefined ? ephemeral : false,
+      ephemeral: ephemeral !== undefined ? ephemeral : undefined,
       maxAutoHops,
       noBridge: true,
       includeTree: Boolean(options.includeTree) && !fullRepo,
@@ -530,16 +557,25 @@ export async function consultDual(options = {}) {
         goal: targetGoal,
         deliverable
       });
+      const canResumeSame = !latestTurn?.ephemeral && Boolean(latestTurn?.consultationId);
+      const nextQuestion = canResumeSame
+        ? followUp
+        : `${followUp}\n\n[Prior response]:\n${String(latestTurn.responseText || combinedText).slice(0, 2000)}`;
       const nextTurn = await dispatch({
-        question: followUp,
+        question: nextQuestion,
         provider: prov,
         mode,
         role: effectiveRole,
-        resumeConsultationId: latestTurn.consultationId,
+        forceNewChat: canResumeSame ? false : true,
+        resumeConsultationId: canResumeSame ? latestTurn.consultationId : undefined,
         sessionKey: sessionKey || undefined,
         workspaceRoot: repoRoot || undefined,
+        files,
+        filesTouched: files.length,
+        parallel: Boolean(options.parallel),
+        sensitive: Boolean(options.sensitive),
         persist,
-        ephemeral: ephemeral !== undefined ? ephemeral : false,
+        ephemeral: ephemeral !== undefined ? ephemeral : undefined,
         maxAutoHops,
         noBridge: true,
         includeTree: false,
@@ -842,12 +878,15 @@ export async function runTask(options = {}) {
         forceNewChat: forceNewChat || (!sessionKey && !taskId),
         sessionKey: sessionKey || undefined,
         taskId: taskId || undefined,
+        parallel: true,
+        sensitive: Boolean(options.sensitive),
         persist,
         ephemeral: ephemeral !== undefined ? ephemeral : undefined,
         maxAutoHops,
         noBridge,
         includeTree: Boolean(options.includeTree) && !fullRepo,
         repoRoot,
+        files,
         filesTouched: files.length,
         estimatedTokens,
         effort: pEffort,
@@ -871,12 +910,14 @@ export async function runTask(options = {}) {
         forceNewChat: shouldForceNewChat || (!sessionKey && !taskId),
         sessionKey: sessionKey || undefined,
         taskId: taskId || undefined,
+        sensitive: Boolean(options.sensitive),
         persist,
         ephemeral: ephemeral !== undefined ? ephemeral : undefined,
         maxAutoHops,
         noBridge,
         includeTree: Boolean(options.includeTree) && !fullRepo,
         repoRoot,
+        files,
         filesTouched: files.length,
         estimatedTokens,
         effort: resolvedEffort,
@@ -895,12 +936,14 @@ export async function runTask(options = {}) {
       resumeConsultationId,
       sessionKey: sessionKey || undefined,
       taskId: taskId || undefined,
+      sensitive: Boolean(options.sensitive),
       persist,
       ephemeral: ephemeral !== undefined ? ephemeral : undefined,
       maxAutoHops,
       noBridge,
       includeTree: Boolean(options.includeTree) && !fullRepo,
       repoRoot,
+      files,
       filesTouched: files.length,
       estimatedTokens,
       effort: resolvedEffort,
@@ -963,20 +1006,26 @@ export async function runTask(options = {}) {
         goal: effectiveGoal,
         deliverable
       });
+      const canResumeSame = !latestOutcome?.ephemeral && Boolean(latestOutcome?.consultationId);
+      const nextFollowUp = canResumeSame
+        ? followUp
+        : `${followUp}\n\n[Prior response]:\n${String(latestOutcome.responseText || combinedText).slice(0, 2000)}`;
       const nextOutcome = await dispatch({
-        question: followUp,
+        question: nextFollowUp,
         provider: latestOutcome.provider || currentProvider,
         mode,
-        forceNewChat: false,
-        resumeConsultationId: latestOutcome.consultationId,
+        forceNewChat: canResumeSame ? false : true,
+        resumeConsultationId: canResumeSame ? latestOutcome.consultationId : undefined,
         sessionKey: sessionKey || undefined,
         taskId: taskId || undefined,
+        sensitive: Boolean(options.sensitive),
         persist,
         ephemeral: ephemeral !== undefined ? ephemeral : undefined,
         maxAutoHops,
         noBridge: true,
         includeTree: false,
         repoRoot,
+        files,
         filesTouched: files.length,
         modelPreference: (latestOutcome.provider || currentProvider) === 'gemini' ? 'Neon' : undefined
       });

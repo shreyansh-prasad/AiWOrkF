@@ -215,14 +215,104 @@ export function getRecentActiveThread(provider, coalesceWindowSec = 600, nowSec 
   `).get(`${normProvider}:%`, `%${normProvider}%`, cutoff) || null;
 }
 
+const SECRET_PATH_RE = /(?:^|[\\/])(?:\.env(?:\.[^\\/]+)?|id_rsa|id_ed25519|.*\.(?:pem|key|p12|pfx|kdbx)|secrets?\.(?:json|ya?ml|toml))$/i;
+const SECRET_TEXT_RE = /\b(?:sk-[a-z0-9]{20,}|ghp_[a-z0-9]{30,}|AKIA[0-9A-Z]{16}|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----)\b/i;
+const CODE_PATH_RE = /(?:src|tests|extension|docs|scripts|tools)[\\/]|\b[a-z0-9_.-]+\.(?:mjs|cjs|ts|tsx|jsx|py|sql|go|rs|java)\b|(?!\b(?:node|next|nuxt|react|vue|angular|express|three|electron|backbone)\.js\b)\b[a-z0-9_.-]+\.js\b/i;
+
 function isSmokePrompt(text = '') {
   return /^\s*(?:reply\s+with\s+)?(?:claude_ok|gemini_ok|ping|pong|smoke\s*test)\b/i.test(String(text || '').trim());
 }
 
 /**
- * Deterministically decides whether a consultation should open a NEW chat or reuse the SAME chat.
- * Normal tasks save into regular Gemini History & Claude Antigravity group by default; only explicit
- * `ephemeral: true` or smoke checks route ephemeral.
+ * Returns true if caller explicitly marks input sensitive or passes credential/key files or secret tokens.
+ */
+export function hasSensitiveInput({ sensitive = false, files = [], question = '', title = '' } = {}) {
+  if (sensitive === true) return true;
+  if (Array.isArray(files) && files.some(f => SECRET_PATH_RE.test(String((typeof f === 'string' ? f : f?.path) || '')))) return true;
+  return SECRET_TEXT_RE.test(`${title}\n${question}`);
+}
+
+/**
+ * Returns true when an analysis/docs/test prompt is concretely anchored in repository files or code paths.
+ */
+export function hasCodeGrounding({ files = [], filesTouched = 0, fullRepo = false, includeTree = false, question = '' } = {}) {
+  const nFiles = Math.max(Number(filesTouched || 0), Array.isArray(files) ? files.length : 0);
+  if (nFiles > 0 || fullRepo === true || includeTree === true) return true;
+  return CODE_PATH_RE.test(String(question || ''));
+}
+
+/**
+ * Pure deterministic classifier for Persistent (history-enabled) vs Ephemeral (Claude Incognito / Gemini Temporary Chat).
+ * First matching rule wins (P0..P10). Workspace path alone does NOT count as continuity identity.
+ */
+export function classifyEphemeralPolicy({
+  resumeConsultationId = null,
+  chatUrl = null,
+  ephemeral = null,
+  persist = false,
+  sensitive = false,
+  mode = 'analysis',
+  role = null,
+  sessionKey = null,
+  taskId = null,
+  threadId = null,
+  files = [],
+  filesTouched = 0,
+  fullRepo = false,
+  includeTree = false,
+  coalesce = false,
+  title = '',
+  question = '',
+  parallel = false,
+  parallelHypotheses = false,
+  hasActiveThread = false,
+  hasWorkspaceAuthor = false
+} = {}) {
+  const normMode = String(mode || 'analysis').toLowerCase();
+  const normRole = String(role || (normMode === 'review' ? 'verifier' : 'author')).toLowerCase();
+  const hasIdentity = Boolean(taskId || sessionKey || threadId);
+
+  if (resumeConsultationId || chatUrl) {
+    return { ephemeral: false, sensitive: false, reason: 'explicit_resume' };
+  }
+  if (ephemeral === true && persist === true) {
+    throw new Error('Conflicting lifecycle flags: ephemeral=true and persist=true cannot both be set.');
+  }
+  if (hasSensitiveInput({ sensitive, files, question, title })) {
+    if (persist === true || ephemeral === false) {
+      throw new Error('Conflicting lifecycle flags: sensitive input cannot be forced into persistent history.');
+    }
+    return { ephemeral: true, sensitive: true, reason: 'sensitive_guard' };
+  }
+  if (ephemeral === true || ephemeral === false) {
+    return { ephemeral, sensitive: false, reason: ephemeral ? 'explicit_ephemeral' : 'explicit_persist' };
+  }
+  if (persist === true) {
+    return { ephemeral: false, sensitive: false, reason: 'explicit_persist' };
+  }
+  if (!hasIdentity && isSmokePrompt(`${title}\n${question}`)) {
+    return { ephemeral: true, sensitive: false, reason: 'smoke_check' };
+  }
+  if (parallel === true || parallelHypotheses === true || Number(parallelHypotheses) > 1) {
+    return { ephemeral: true, sensitive: false, reason: 'fanout_branch' };
+  }
+  if (normRole === 'verifier' || normMode === 'review') {
+    return (hasIdentity || hasWorkspaceAuthor)
+      ? { ephemeral: false, sensitive: false, reason: 'gated_verifier' }
+      : { ephemeral: true, sensitive: false, reason: 'adhoc_blind_review' };
+  }
+  if (normMode === 'edit' || normMode === 'propose') {
+    return { ephemeral: false, sensitive: false, reason: 'continuity_mode' };
+  }
+  if (hasIdentity || hasActiveThread || coalesce === true || hasCodeGrounding({ files, filesTouched, fullRepo, includeTree, question })) {
+    return { ephemeral: false, sensitive: false, reason: 'workspace_grounded' };
+  }
+  return { ephemeral: true, sensitive: false, reason: 'stateless_oneoff' };
+}
+
+/**
+ * Deterministically decides whether a consultation should open a NEW chat or reuse the SAME chat,
+ * and whether it should run in Persistent History vs Ephemeral (Claude Incognito / Gemini Temporary Chat).
  */
 export function decideChatLifecycle({
   forceNewChat = false,
@@ -238,6 +328,13 @@ export function decideChatLifecycle({
   model = null,
   workspaceRoot = null,
   workspace = null,
+  files = [],
+  filesTouched = 0,
+  fullRepo = false,
+  includeTree = false,
+  parallel = false,
+  parallelHypotheses = false,
+  sensitive = false,
   title = '',
   question = '',
   previousMode = null,
@@ -260,9 +357,6 @@ export function decideChatLifecycle({
   const candidateId = rawId
     ? (String(rawId).includes(':') ? String(rawId) : `${normProvider}:${rawId}`)
     : (normWs ? deriveWorkspaceThreadId(normProvider, normWs, normRole) : null);
-  const smokeCheck = !persist && !sessionKey && !taskId && isSmokePrompt(`${title}\n${question}`);
-  const defaultEphemeral = !resumeConsultationId && !chatUrl && smokeCheck;
-  const effectiveEphemeral = (ephemeral !== null && ephemeral !== undefined) ? !!ephemeral : defaultEphemeral;
 
   let existingThread = null;
   if (candidateId) {
@@ -275,6 +369,53 @@ export function decideChatLifecycle({
       existingThread = getActiveWorkspaceThread(normProvider, normWs, normRole);
     } catch {}
   }
+
+  let hasWorkspaceAuthor = false;
+  if (normRole === 'verifier' && normWs && !forceNewChat && !newChat) {
+    try {
+      const authorThread = getActiveWorkspaceThread(normProvider, normWs, 'author');
+      hasWorkspaceAuthor = Boolean(authorThread?.chat_url);
+    } catch {}
+  }
+
+  const policy = classifyEphemeralPolicy({
+    resumeConsultationId,
+    chatUrl,
+    ephemeral,
+    persist,
+    sensitive,
+    mode,
+    role: normRole,
+    sessionKey,
+    taskId,
+    threadId,
+    files,
+    filesTouched,
+    fullRepo,
+    includeTree,
+    coalesce: Boolean(coalesce && !forceNewChat && !newChat),
+    title,
+    question,
+    parallel,
+    parallelHypotheses,
+    hasActiveThread: Boolean(existingThread?.chat_url && !forceNewChat && !newChat),
+    hasWorkspaceAuthor
+  });
+
+  if (policy.ephemeral) {
+    return {
+      action: 'NEW',
+      forceNewChat: true,
+      continueChat: false,
+      ephemeral: true,
+      sensitive: Boolean(policy.sensitive),
+      threadId: null,
+      chatUrl: null,
+      reason: policy.reason
+    };
+  }
+
+  const effectiveEphemeral = false;
 
   if (forceNewChat === true || newChat === true) {
     if (existingThread) {
@@ -370,7 +511,7 @@ export function decideChatLifecycle({
       ephemeral: effectiveEphemeral,
       threadId: candidateId,
       chatUrl: null,
-      reason: 'fresh_task'
+      reason: policy.reason || 'fresh_task'
     };
   }
 
@@ -481,6 +622,9 @@ export default {
   ensureChatThreadsSchema,
   normalizeWorkspacePath,
   deriveWorkspaceThreadId,
+  hasSensitiveInput,
+  hasCodeGrounding,
+  classifyEphemeralPolicy,
   getActiveThread,
   getActiveWorkspaceThread,
   getRecentActiveThread,

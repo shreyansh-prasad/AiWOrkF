@@ -26,8 +26,8 @@ Local Node.js/SQLite orchestration daemon + Manifest V3 Chrome extension that co
   - Response-reactive two-way dialogue: encourages peers to ask clarifying questions back on the exact `SAME` chat thread (`brain.dialogue_step` / `--resume`), classifies replies (`COMPLETE_AND_CLEAR` | `NEEDS_CLARIFICATION` | `INCOMPLETE_OR_SHALLOW` | `UNAVAILABLE_OR_ERROR`), stitches boundary overlaps without duplicating indented lines or re-opened fences, and surfaces explicit `[ALERT] GEMINI NEON NOT USED` / `[ALERT] CLAUDE NOT USED` health warnings on CAPTCHA, quota, transient, or premature-stop failures.
   - Automatic clarification extraction (`<needs>`) with up to 5-hop pure-Node codebase triage ([clarification.js](src/core/clarification.js), [repo-explorer.js](src/core/repo-explorer.js)).
   - Bounded parallel hypothesis search (`runParallelHypotheses`) and difficulty/quota-aware escalation ladder (`effort-router.js`).
-- **Role-Aware Continuity & Delta Context:**
-  - `chat_threads` persists `provider`, `model`, `workspace`, `role`, `state`, and `manifest_json` ([threads.js](src/storage/threads.js)).
+- **Role-Aware Continuity, Sweet-Spot Privacy & Delta Context:**
+  - `chat_threads` persists `provider`, `model`, `workspace`, `role`, `state`, and `manifest_json` ([threads.js](src/storage/threads.js)), while `classifyEphemeralPolicy` ([ADR 0013](docs/decisions/0013-sweet-spot-ephemeral-chat-policy.md)) automatically routes stateless one-offs, fan-out races, ad-hoc blind reviews, and fail-closed `--sensitive` prompts to **Claude Incognito / Gemini Temporary Chat**, and keeps codebase/file-grounded work, `edit`/`propose`, and `sessionKey` threads in persistent History / `"Antigravity"` group.
   - Reuses healthy `author` chats (`SAME`) within 4h/12 turns/60% window, isolates `verifier` sessions (`role_independence`), and sends file-hash diffs instead of re-sending full trees (`buildFileManifestSnapshot` / `computeFileManifestDiff`).
 - **Fail-Closed Circuit Breaker & Quota Arbitrage:**
   - Rejects bare provider error banners (`"I encountered an error doing what you asked."`, `"Sorry, something went wrong."`, `"I'm having a hard time fulfilling your request."`) across Chrome content scripts, `/api/respond`, `/api/ask`, and `pod_cache`.
@@ -135,7 +135,3 @@ docs/decisions/   # Append-only ADRs (0001–0012)
 - [USAGE_GUIDE.md](USAGE_GUIDE.md) & [REMOTE_MCP_SETUP.md](REMOTE_MCP_SETUP.md) — End-to-end setup & remote connector guide
 - [AGENTS.md](AGENTS.md), [BOUNDARIES.md](BOUNDARIES.md), [GLOSSARY.md](GLOSSARY.md) — Operating invariants & domain terms
 - [docs/GOTCHAS.md](docs/GOTCHAS.md) & [docs/UNKNOWNS.md](docs/UNKNOWNS.md) — Verified platform traps & risk register
-
-## License
-
-[MIT](LICENSE)
