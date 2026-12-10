@@ -1,6 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert';
+import fs from 'node:fs';
+import path from 'node:path';
+import vm from 'node:vm';
 import { routeEffort, routeNeonEffort, selectEscalationStep } from '../src/core/effort-router.js';
+import { runTask } from '../src/core/orchestrator.js';
 
 test('Cognitive Effort Routers (Claude Sonnet 5.5 & Gemini Neon)', async (t) => {
   await t.test('Claude routeEffort still behaves consistently', () => {
@@ -104,5 +108,162 @@ test('Cognitive Effort Routers (Claude Sonnet 5.5 & Gemini Neon)', async (t) => 
     });
     assert.strictEqual(kiroBudgetStep.escalate, true);
     assert.strictEqual(kiroBudgetStep.nextTier, 'antigravity');
+  });
+
+  await t.test('runTask routes small 1-file Neon analysis tasks to low effort (not medium)', async () => {
+    const dispatches = [];
+    await runTask({
+      question: 'Summarize what this helper does',
+      provider: 'gemini',
+      mode: 'analysis',
+      files: ['package.json'],
+      noBridge: true,
+      noAutoStart: true,
+      dynamicPrompting: false,
+      quotaStates: { gemini: { quota: { zone: 'HEALTHY', neonAvailable: true, remainingPct: 90 } } },
+      ensureDaemonFn: async () => ({ running: true }),
+      askFn: async (payload) => {
+        dispatches.push(payload);
+        return { success: true, provider: 'gemini', consultationId: 'c_eff_low', responseText: 'Concise helper summary.' };
+      }
+    });
+    assert.strictEqual(dispatches[0].effort, 'low', 'Single-file Neon analysis must route to low, not medium');
+  });
+
+  await t.test('gemini-content.js selectNeonThinkingLevel single-clicks submenu without double-toggle and extracts hidden-tab text', async () => {
+    const code = fs.readFileSync(path.resolve('extension/gemini-content.js'), 'utf-8');
+    let menuOpen = false;
+    let submenuOpen = false;
+    let selectedLevel = 'medium';
+    let pickerClicks = 0;
+
+    const mkVisibleEl = ({ tagName = 'BUTTON', role = 'menuitem', txt = '', aria = '', listeners = {}, getAttr = null } = {}) => ({
+      tagName,
+      offsetWidth: 80,
+      offsetHeight: 28,
+      getBoundingClientRect: () => ({ left: 10, top: 10, width: 80, height: 28 }),
+      getClientRects: () => [{ left: 10, top: 10, width: 80, height: 28 }],
+      get innerText() { return txt; },
+      getAttribute: (k) => {
+        if (getAttr) {
+          const v = getAttr(k);
+          if (v !== undefined) return v;
+        }
+        if (k === 'role') return role;
+        if (k === 'aria-label') return aria;
+        return null;
+      },
+      closest: () => null,
+      dispatchEvent: (ev) => {
+        if (ev && ev.type === 'click' && listeners.click) listeners.click();
+        return true;
+      },
+      click: () => {
+        if (listeners.click) listeners.click();
+      }
+    });
+
+    const picker = mkVisibleEl({
+      tagName: 'BUTTON',
+      role: 'button',
+      txt: 'GeminiNeon',
+      aria: 'Model picker',
+      listeners: {
+        click: () => {
+          pickerClicks++;
+          menuOpen = !menuOpen;
+          if (!menuOpen) submenuOpen = false;
+        }
+      },
+      getAttr: (k) => (k === 'aria-expanded' ? String(menuOpen) : undefined)
+    });
+
+    const thinkingTrigger = mkVisibleEl({
+      role: 'menuitem',
+      txt: 'Thinking level\nMedium',
+      listeners: {
+        click: () => {
+          submenuOpen = !submenuOpen;
+        }
+      }
+    });
+
+    const levelItems = ['Low', 'Medium', 'High'].map((lvl) => mkVisibleEl({
+      role: 'menuitemradio',
+      txt: lvl,
+      listeners: {
+        click: () => {
+          selectedLevel = lvl.toLowerCase();
+          submenuOpen = false;
+          menuOpen = false;
+        }
+      },
+      getAttr: (k) => (k === 'aria-checked' ? String(selectedLevel === lvl.toLowerCase()) : undefined)
+    }));
+
+    const ctx = vm.createContext({
+      window: {
+        location: { href: 'https://gemini.google.com/app', pathname: '/app' },
+        getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+        addEventListener() {}
+      },
+      document: {
+        visibilityState: 'hidden',
+        body: { innerText: '' },
+        querySelector: () => null,
+        querySelectorAll: (sel) => {
+          const s = String(sel || '');
+          if (s.includes('.cdk-overlay-container')) {
+            if (!menuOpen) return [];
+            return submenuOpen ? [thinkingTrigger, ...levelItems] : [thinkingTrigger];
+          }
+          return [];
+        },
+        createElement: () => ({ style: {} }),
+        head: { appendChild() {} },
+        dispatchEvent() {}
+      },
+      chrome: {
+        runtime: {
+          connect: () => ({ onDisconnect: { addListener() {} } }),
+          onMessage: { addListener() {} },
+          sendMessage: (_m, cb) => cb && cb({ ok: true })
+        },
+        storage: { local: { get: (_k, cb) => cb && cb({}), set() {} } }
+      },
+      MouseEvent: class { constructor(type) { this.type = type; } },
+      PointerEvent: class { constructor(type) { this.type = type; } },
+      KeyboardEvent: class { constructor(type) { this.type = type; } },
+      MutationObserver: class { observe() {} disconnect() {} },
+      console: { log() {}, warn() {}, error() {} },
+      setTimeout, clearTimeout, setInterval: () => 1, clearInterval: () => {},
+      globalThis: {}
+    });
+    ctx.globalThis = ctx;
+    vm.runInContext(code, ctx);
+
+    const res = await ctx.selectNeonThinkingLevel('high', picker);
+    assert.strictEqual(res.appliedInUi, true, 'Must apply Neon thinking level in UI via single click');
+    assert.strictEqual(res.level, 'high');
+    assert.strictEqual(selectedLevel, 'high');
+    assert.strictEqual(pickerClicks, 1, 'Must click picker ONCE and not double-toggle menu closed');
+
+    // Hidden-tab textContent fallback when innerText returns ""
+    const occludedMd = {
+      innerText: '',
+      textContent: 'Verified architectural finding from Neon.',
+      querySelectorAll: () => [],
+      cloneNode: () => ({
+        querySelectorAll: () => [],
+        innerText: '',
+        textContent: 'Verified architectural finding from Neon.'
+      })
+    };
+    const occludedResp = {
+      innerText: '',
+      querySelector: (sel) => (String(sel).includes('.markdown') ? occludedMd : null),
+      querySelectorAll: (sel) => (String(sel).includes('.markdown') ? [occludedMd] : [])
+    };
+    assert.strictEqual(ctx.extractGeminiAnswerText(occludedResp), 'Verified architectural finding from Neon.');
   });
 });

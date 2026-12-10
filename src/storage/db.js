@@ -81,14 +81,31 @@ export function initDatabase(dbPath = null) {
     ['last_mode', 'TEXT'],
     ['last_error_class', 'TEXT'],
     ['tokens_est', 'INTEGER DEFAULT 0'],
-    ['consecutive_fail', 'INTEGER DEFAULT 0']
+    ['consecutive_fail', 'INTEGER DEFAULT 0'],
+    ['thread_key', 'TEXT'],
+    ['scope_key', 'TEXT'],
+    ['generation', 'INTEGER NOT NULL DEFAULT 0'],
+    ['retired_reason', 'TEXT']
   ];
   for (const [col, def] of threadAdditions) {
     if (!threadCols.has(col)) {
       db.exec(`ALTER TABLE chat_threads ADD COLUMN ${col} ${def};`);
     }
   }
+  db.exec('UPDATE chat_threads SET thread_key = id WHERE thread_key IS NULL;');
+  db.exec(`UPDATE chat_threads SET status = 'RETIRED', retired_reason = COALESCE(retired_reason, 'migration_dedup')
+    WHERE status = 'ACTIVE' AND id NOT IN (
+      SELECT a.id FROM chat_threads a
+      WHERE a.status = 'ACTIVE'
+        AND a.rowid = (
+          SELECT b.rowid FROM chat_threads b
+          WHERE b.thread_key = a.thread_key AND b.status = 'ACTIVE'
+          ORDER BY b.updated_at DESC, b.rowid DESC LIMIT 1
+        )
+    );`);
   db.exec('CREATE INDEX IF NOT EXISTS idx_chat_threads_workspace ON chat_threads(workspace, provider, role);');
+  db.exec('CREATE UNIQUE INDEX IF NOT EXISTS ux_chat_threads_active_key ON chat_threads(thread_key) WHERE status = \'ACTIVE\';');
+  db.exec('CREATE INDEX IF NOT EXISTS ix_chat_threads_ws_lookup ON chat_threads(provider, workspace, role, status, scope_key, updated_at DESC);');
 
   dbInstance = db;
   dbInstancePath = resolvedTarget;

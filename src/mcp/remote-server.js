@@ -13,7 +13,7 @@ import { formatRepoTree } from '../core/repo-explorer.js';
 import { compileClarificationReply, injectInteractiveBridgeHint, lintPeerPrompt } from '../core/prompt-compiler.js';
 import { getActiveThread, getRecentActiveThread, recordThreadTurn, retireThread, decideChatLifecycle } from '../storage/threads.js';
 import { classifyProviderErrorText, computeRequestSignature, FailureCircuitBreaker } from '../core/circuit-breaker.js';
-import { formatProviderHealthAlert } from '../core/dialogue.js';
+import { formatProviderHealthAlert, isTurn1NegationResponse } from '../core/dialogue.js';
 import { discoverProjects, createInboundHandoff, listInboundHandoffs, DEFAULT_PROJECTS_ROOT } from '../core/reverse-handoff.js';
 import { WebSocketHub } from './ws-hub.js';
 
@@ -456,13 +456,17 @@ export class RemoteMCPServer {
                 const rawThread = metadata?.threadId || snapshot?.threadId || rowObj.task_id || rowObj.id;
                 const threadId = rawThread && String(rawThread).includes(':') ? rawThread : `${snapProvider}:${rawThread}`;
                 if (!snapshot?.ephemeral && rawThread && metadata?.chatUrl) {
+                  const promptTok = Number(snapshot?.estimatedTokens || Math.ceil(String(rowObj.question || '').length / 4));
+                  const respTok = Math.ceil(String(responseText || '').length / 4);
                   recordThreadTurn(threadId, rowObj.task_id, metadata.chatUrl, {
                     provider: snapProvider,
                     workspace: snapshot?.workspaceRoot || null,
                     role: snapshot?.role || 'author',
                     model: metadata?.observedModel || snapshot?.modelPreference || null,
                     mode: snapshot?.mode || null,
-                    tokensEst: Number(metadata?.tokensEst || snapshot?.estimatedTokens || Math.ceil(String(responseText).length / 4))
+                    threadKey: snapshot?.threadKey || metadata?.threadKey || threadId,
+                    scopeKey: snapshot?.scopeKey !== undefined ? snapshot.scopeKey : undefined,
+                    tokensEst: Number(metadata?.tokensEst || (promptTok + respTok))
                   });
                 }
               };
@@ -607,7 +611,7 @@ export class RemoteMCPServer {
                 workspaceRoot = null,
                 coalesce = false,
                 idleTtlSec = null,
-                maxThreadTurns = 12,
+                maxThreadTurns = 16,
                 noBridge = false,
                 includeTree = null,
                 persist = false,
@@ -622,9 +626,10 @@ export class RemoteMCPServer {
                 allowVerbatim = false,
                 repoRoot = process.cwd()
               } = data;
+              const effectiveWorkspaceRoot = workspaceRoot || data.repoRoot || null;
               const effectiveIdleTtl = idleTtlSec !== null && idleTtlSec !== undefined
                 ? Number(idleTtlSec)
-                : ((workspaceRoot || sessionKey || persist) ? 14400 : 1800);
+                : ((effectiveWorkspaceRoot || sessionKey || persist) ? 14400 : 1800);
               if (!question) {
                 sendJson(400, { error: 'question is required' });
                 return;
@@ -675,7 +680,7 @@ export class RemoteMCPServer {
                     mode: resolvedMode,
                     ambiguous: Boolean(data.ambiguous),
                     irreversible: Boolean(data.irreversible),
-                    hasOracle: data.hasOracle !== undefined ? Boolean(data.hasOracle) : (resolvedMode === 'edit')
+                    hasOracle: data.hasOracle !== undefined ? Boolean(data.hasOracle) : true
                   }).toLowerCase()
                 : routeEffort({
                     text: question,
@@ -704,7 +709,7 @@ export class RemoteMCPServer {
               // Query Deduplication + Circuit Breaker Guard BEFORE creating consultation
               const { requestHash, topicHash } = computeRequestSignature({
                 provider: normProvider,
-                sessionKey: sessionKey || workspaceRoot || '',
+                sessionKey: sessionKey || effectiveWorkspaceRoot || '',
                 prompt: question,
                 mode: resolvedMode
               });
@@ -756,6 +761,9 @@ export class RemoteMCPServer {
               }
 
               let activeThreadId = data.threadId || null;
+              let activeThreadKey = null;
+              let activeScopeKey = data.scopeKey !== undefined ? data.scopeKey : null;
+              let seedFromThreadId = null;
               let activeChatUrl = data.chatUrl || null;
               let currentQuestion = question;
               let effectiveForceNewChat = true;
@@ -840,7 +848,8 @@ export class RemoteMCPServer {
                     mode: resolvedMode,
                     role,
                     model: modelPreference,
-                    workspaceRoot: workspaceRoot || null,
+                    workspaceRoot: effectiveWorkspaceRoot,
+                    scopeKey: data.scopeKey !== undefined ? data.scopeKey : null,
                     files,
                     filesTouched,
                     fullRepo: Boolean(fullRepo),
@@ -855,13 +864,18 @@ export class RemoteMCPServer {
                     ephemeral,
                     persist: Boolean(persist),
                     idleTtlSec: effectiveIdleTtl,
-                    maxTurns: maxThreadTurns
+                    maxTurns: maxThreadTurns,
+                    ...(data.sprawlWindowSec !== undefined ? { sprawlWindowSec: Number(data.sprawlWindowSec) } : {}),
+                    ...(data.sprawlMaxNew !== undefined ? { sprawlMaxNew: Number(data.sprawlMaxNew) } : {})
                   });
                 } catch (lcErr) {
                   sendJson(400, { success: false, code: 'LIFECYCLE_CONFLICT', error: lcErr.message });
                   return;
                 }
                 activeThreadId = lifecycle.threadId || null;
+                activeThreadKey = lifecycle.threadKey || activeThreadId;
+                activeScopeKey = lifecycle.scopeKey !== undefined ? lifecycle.scopeKey : null;
+                seedFromThreadId = lifecycle.seedFrom || null;
                 activeChatUrl = lifecycle.chatUrl || activeChatUrl;
                 effectiveForceNewChat = lifecycle.forceNewChat;
                 effectiveContinueChat = lifecycle.continueChat;
@@ -897,7 +911,7 @@ export class RemoteMCPServer {
                             mode: resolvedMode,
                             ambiguous: Boolean(data.ambiguous),
                             irreversible: Boolean(data.irreversible),
-                            hasOracle: data.hasOracle !== undefined ? Boolean(data.hasOracle) : (resolvedMode === 'edit')
+                            hasOracle: data.hasOracle !== undefined ? Boolean(data.hasOracle) : true
                           }).toLowerCase()
                         : routeEffort({
                             text: currentQuestion,
@@ -953,7 +967,7 @@ export class RemoteMCPServer {
                 this.inFlightRequests.set(queryHash, inflightPromise);
               }
 
-              const releaseSessionLock = activeThreadId ? await this.acquireSessionLock(activeThreadId) : null;
+              const releaseSessionLock = (activeThreadKey || activeThreadId) ? await this.acquireSessionLock(activeThreadKey || activeThreadId) : null;
               try {
                 // Re-check thread state inside lock in case a concurrent turn on same sessionKey just bound chatUrl
                 if (!effectiveEphemeral && !resumeConsultationId && !forceNewChat && activeThreadId && effectiveForceNewChat) {
@@ -966,7 +980,8 @@ export class RemoteMCPServer {
                     mode: resolvedMode,
                     role,
                     model: modelPreference,
-                    workspaceRoot: workspaceRoot || null,
+                    workspaceRoot: effectiveWorkspaceRoot,
+                    scopeKey: activeScopeKey,
                     files,
                     filesTouched,
                     fullRepo: Boolean(fullRepo),
@@ -982,11 +997,39 @@ export class RemoteMCPServer {
                   });
                   if (lockedLifecycle.action === 'SAME' && lockedLifecycle.chatUrl) {
                     activeChatUrl = lockedLifecycle.chatUrl;
+                    activeThreadId = lockedLifecycle.threadId || activeThreadId;
+                    activeThreadKey = lockedLifecycle.threadKey || activeThreadId;
+                    activeScopeKey = lockedLifecycle.scopeKey !== undefined ? lockedLifecycle.scopeKey : activeScopeKey;
+                    seedFromThreadId = null;
                     effectiveForceNewChat = false;
                     effectiveContinueChat = true;
                     chatAction = 'SAME';
                     chatActionReason = lockedLifecycle.reason;
                   }
+                }
+
+                if (seedFromThreadId && effectiveForceNewChat && !effectiveContinueChat && !noBridge) {
+                  try {
+                    const priorThread = db.prepare('SELECT chat_url FROM chat_threads WHERE id = ?').get(seedFromThreadId);
+                    const priorConsult = db.prepare(`
+                      SELECT response_text FROM consultations
+                      WHERE status IN ('ANSWERED', 'READY_FOR_ANTIGRAVITY', 'APPLIED')
+                        AND response_text IS NOT NULL
+                        AND (
+                          (json_valid(response_metadata) AND json_extract(response_metadata, '$.chatUrl') = ?)
+                          OR (json_valid(context_snapshot) AND json_extract(context_snapshot, '$.threadId') = ?)
+                        )
+                      ORDER BY rowid DESC LIMIT 1
+                    `).get(priorThread?.chat_url || '', seedFromThreadId);
+                    const seedText = String(priorConsult?.response_text || '').trim();
+                    if (
+                      seedText &&
+                      !classifyProviderErrorText(seedText).isError &&
+                      !isTurn1NegationResponse(seedText)
+                    ) {
+                      currentQuestion = `# Prior Generation Context (${seedFromThreadId})\n${seedText.slice(0, 1200)}\n\n---\n\n${currentQuestion}`;
+                    }
+                  } catch {}
                 }
 
               while (true) {
@@ -999,17 +1042,23 @@ export class RemoteMCPServer {
                     provider: normProvider,
                     mode: resolvedMode,
                     role: role || undefined,
-                    workspaceRoot: workspaceRoot || undefined,
+                    workspaceRoot: effectiveWorkspaceRoot || undefined,
                     requestHash,
                     topicHash,
                     rawPrompt: true,
                     threadId: activeThreadId || undefined,
+                    threadKey: activeThreadKey || undefined,
+                    scopeKey: activeScopeKey !== null && activeScopeKey !== undefined ? activeScopeKey : undefined,
                     chatUrl: activeChatUrl || undefined,
                     forceNewChat: effectiveForceNewChat,
                     continueChat: effectiveContinueChat,
                     ephemeral: effectiveEphemeral,
                     sensitive: effectiveSensitive,
                     lifecycleReason: chatActionReason,
+                    estimatedTokens: Math.max(estPromptTokens, Math.ceil(String(currentQuestion || '').length / 4)),
+                    retries: data.retries !== undefined
+                      ? Number(data.retries)
+                      : ((effectiveEphemeral && (chatActionReason === 'smoke_check' || chatActionReason === 'fanout_branch')) ? 0 : undefined),
                     remainingAutoHops: Math.max(0, safeMaxHops - hop),
                     reasoningEffort: resolvedEffort,
                     modelPreference: resolvedModel,
@@ -1184,7 +1233,12 @@ export class RemoteMCPServer {
                   provider: normProvider,
                   consultationId: consult.id,
                   threadId: boundThreadId,
+                  threadKey: rowMeta.threadKey || activeThreadKey || boundThreadId,
+                  scopeKey: activeScopeKey !== undefined ? activeScopeKey : null,
                   chatUrl: boundChatUrl,
+                  reasoningEffort: resolvedEffort,
+                  observedEffort: rowMeta.observedEffort || null,
+                  effortAppliedInUi: rowMeta.effortAppliedInUi !== undefined ? Boolean(rowMeta.effortAppliedInUi) : null,
                   responseText: row.response_text,
                   quotaAdjusted: Boolean(quotaPlan?.adjusted),
                   quotaZone: quotaPlan?.zone || 'HEALTHY',
@@ -1564,6 +1618,8 @@ export class RemoteMCPServer {
       provider,
       mode: contextSnapshot?.mode || 'analysis',
       threadId,
+      threadKey: contextSnapshot?.threadKey || threadId || null,
+      scopeKey: contextSnapshot?.scopeKey !== undefined ? contextSnapshot.scopeKey : null,
       title: full.title,
       question: full.question,
       contextSnapshot,
@@ -1574,6 +1630,7 @@ export class RemoteMCPServer {
         : false,
       sensitive: Boolean(contextSnapshot?.sensitive),
       lifecycleReason: contextSnapshot?.lifecycleReason || null,
+      retries: contextSnapshot?.retries !== undefined ? Number(contextSnapshot.retries) : undefined,
       chatUrl,
       turnIndex,
       rawPrompt: contextSnapshot?.rawPrompt,

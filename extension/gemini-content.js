@@ -108,6 +108,30 @@ function isGeminiUiPlaceholderOnly(text) {
   return !s || /^(?:gemini\s+said|show\s+thinking|hide\s+thinking|answer\s+now|skip\s+thinking|thinking\.{0,3}|sources|copy|just\s+now)$/i.test(s);
 }
 
+function extractNodeTextFallback(node) {
+  if (!node) return '';
+  if (typeof node.cloneNode !== 'function') return String(node.textContent || '').trim();
+  try {
+    const clone = node.cloneNode(true);
+    for (const dead of Array.from(clone.querySelectorAll(`${GEMINI_SELECTORS.thinkingContainers}, style, script, noscript, svg, button, [role="button"], message-actions`))) {
+      dead.remove();
+    }
+    if (typeof clone.querySelectorAll === 'function') {
+      for (const br of Array.from(clone.querySelectorAll('br'))) {
+        br.replaceWith('\n');
+      }
+      for (const blk of Array.from(clone.querySelectorAll('p, li, h1, h2, h3, h4, h5, h6, pre, tr, blockquote'))) {
+        blk.append('\n');
+      }
+    }
+    return String(clone.textContent || '')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim();
+  } catch {
+    return String(node.textContent || '').trim();
+  }
+}
+
 function extractGeminiAnswerText(responseEl) {
   if (!responseEl) return '';
   const rawNodes = Array.from(responseEl.querySelectorAll(GEMINI_SELECTORS.responseMarkdown.join(', ')));
@@ -118,7 +142,11 @@ function extractGeminiAnswerText(responseEl) {
 
   let text = '';
   if (topNodes.length > 0) {
-    text = topNodes.map(n => n.innerText || '').join('\n\n');
+    text = topNodes.map(n => n.innerText || '').join('\n\n').trim();
+    if (!text) {
+      // Occluded/backgrounded Chrome tabs can pause CSS reveal so innerText is "" while streamed markdown textContent is complete.
+      text = topNodes.map(n => extractNodeTextFallback(n)).filter(Boolean).join('\n\n').trim();
+    }
   } else {
     let hasThinkingOnly = false;
     let thoughtNodes = [];
@@ -132,7 +160,7 @@ function extractGeminiAnswerText(responseEl) {
         for (const el of Array.from(clone.querySelectorAll(`${GEMINI_SELECTORS.thinkingContainers}, message-actions, button, [role="button"]`))) {
           el.remove();
         }
-        const remainder = (clone.innerText || '')
+        const remainder = (clone.innerText || extractNodeTextFallback(clone) || '')
           .replace(/^\s*(Gemini said|Answer now|Show thinking|Hide thinking)\s*$/gim, '')
           .trim();
         if (remainder.length > 0) {
@@ -426,6 +454,8 @@ function isEditorContentComplete(expected, actual) {
 
 function populateQuillParagraphs(editor, text) {
   while (editor.firstChild) editor.removeChild(editor.firstChild);
+  const frag = typeof document.createDocumentFragment === 'function' ? document.createDocumentFragment() : null;
+  const target = frag || editor;
   const lines = (text || '').split(/\r?\n/);
   for (const line of lines) {
     const p = document.createElement('p');
@@ -434,10 +464,11 @@ function populateQuillParagraphs(editor, text) {
     } else {
       p.appendChild(document.createElement('br'));
     }
-    editor.appendChild(p);
+    target.appendChild(p);
   }
+  if (frag) editor.appendChild(frag);
   if (editor.classList) editor.classList.remove('ql-blank');
-  editor.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text }));
+  editor.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: String(text || '').slice(-32) }));
   editor.dispatchEvent(new Event('change', { bubbles: true }));
 }
 
@@ -575,41 +606,38 @@ async function setEditorInlineText(editor, text) {
     } catch {}
   };
 
-  // 1. Prefer MAIN-world ClipboardEvent plain-text paste (avoids per-line Quill \u200b cursor artifacts)
+  // 1. Prefer MAIN-world paste / fragment population with hard timeout so background/large inputs never wedge IPC
   selectAndDelete();
   if (typeof chrome !== 'undefined' && chrome.runtime && typeof chrome.runtime.sendMessage === 'function') {
-    const mainRes = await new Promise((resolve) => {
-      try {
-        chrome.runtime.sendMessage(
-          { type: 'EXECUTE_MAIN_WORLD_ATTACH', text: cleanRaw, mode: 'inline_paste' },
-          (res) => resolve(res || { ok: false })
-        );
-      } catch {
-        resolve({ ok: false });
-      }
-    });
+    const mainRes = await sendRuntimeMessageSafe(
+      { type: 'EXECUTE_MAIN_WORLD_ATTACH', text: cleanRaw, mode: 'inline_paste' },
+      5000
+    );
     await sleep(120);
     cleanEditorZeroWidthNodes(editor);
     if (mainRes && mainRes.ok && isEditorContentComplete(cleanRaw, editor.innerText)) {
+      remoteTrace(`Inline inject via ${mainRes.method || 'main'} (len=${cleanRaw.length})`);
       return true;
     }
   }
 
-  // 2. Single-shot synchronous execCommand('insertText') fallback without per-line insertLineBreak \u200b injection
-  selectAndDelete();
-  try {
-    document.execCommand('insertText', false, cleanRaw);
-    cleanEditorZeroWidthNodes(editor);
-    editor.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: cleanRaw.slice(-32) }));
-    editor.dispatchEvent(new Event('change', { bubbles: true }));
-    await sleep(80);
-    if (isEditorContentComplete(cleanRaw, editor.innerText)) {
-      return true;
-    }
-  } catch {}
+  // 2. Single-shot synchronous execCommand('insertText') fallback only for short prompts (<= 2KB)
+  if (cleanRaw.length <= 2000) {
+    selectAndDelete();
+    try {
+      document.execCommand('insertText', false, cleanRaw);
+      cleanEditorZeroWidthNodes(editor);
+      editor.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: cleanRaw.slice(-32) }));
+      editor.dispatchEvent(new Event('change', { bubbles: true }));
+      await sleep(80);
+      if (isEditorContentComplete(cleanRaw, editor.innerText)) {
+        remoteTrace(`Inline inject via execCommand (len=${cleanRaw.length})`);
+        return true;
+      }
+    } catch {}
+  }
 
-  // 3. Last resort DOM construction + native execCommand dirty nudge
-  while (editor.firstChild) editor.removeChild(editor.firstChild);
+  // 3. Fast batched DocumentFragment paragraph construction + native 1-char dirty nudge
   populateQuillParagraphs(editor, cleanRaw);
   cleanEditorZeroWidthNodes(editor);
   try {
@@ -641,16 +669,10 @@ async function attachLargePayload(editor, promptText) {
   };
 
   // 1. Prefer MAIN-world attachment via background scripting helper (bypasses isolated-world event filter)
-  const mainResult = await new Promise((resolve) => {
-    try {
-      chrome.runtime.sendMessage(
-        { type: 'EXECUTE_MAIN_WORLD_ATTACH', text: attachmentText, filename: attachmentName },
-        (res) => resolve(res || { ok: false })
-      );
-    } catch {
-      resolve({ ok: false });
-    }
-  });
+  const mainResult = await sendRuntimeMessageSafe(
+    { type: 'EXECUTE_MAIN_WORLD_ATTACH', text: attachmentText, filename: attachmentName },
+    8000
+  );
 
   await sleep(400);
 
@@ -935,9 +957,8 @@ async function waitForGeminiResponse(initialCount, timeoutMs = 240000, expectedS
         latestHasToolbar = hasToolbar;
         // On Gemini, the Send button disappears while Stop is active; absent sendBtn does NOT mean idle.
         const isIdleSendPresent = !!(sendBtn && !sendBtn.disabled && sendBtn.getAttribute('aria-disabled') !== 'true');
-        const isDictatePresentNow = Boolean(queryFirstVisible(['button[aria-label*="Dictate" i]', 'button[aria-label*="Microphone" i]']));
         const quietMs = Date.now() - lastTextChangeAt;
-        const requiredQuietMs = hasToolbar ? 2200 : ((isIdleSendPresent || isDictatePresentNow) ? 10000 : 18000);
+        const requiredQuietMs = hasToolbar ? 2200 : (isIdleSendPresent ? 9000 : 22000);
         const minTicks = hasToolbar ? 4 : 16;
 
         if (
@@ -1114,6 +1135,34 @@ async function waitForGeminiResponse(initialCount, timeoutMs = 240000, expectedS
   }
 }
 
+async function sendRuntimeMessageSafe(msg, timeoutMs = 1500) {
+  if (typeof chrome === 'undefined' || !chrome.runtime || typeof chrome.runtime.sendMessage !== 'function') {
+    return { ok: false, unavailable: true };
+  }
+  return await new Promise((resolve) => {
+    let settled = false;
+    const finish = (val) => {
+      if (settled) return;
+      settled = true;
+      resolve(val);
+    };
+    const timer = setTimeout(() => finish({ ok: false, timedOut: true }), timeoutMs);
+    try {
+      chrome.runtime.sendMessage(msg, (resp) => {
+        clearTimeout(timer);
+        if (chrome.runtime && chrome.runtime.lastError) {
+          finish({ ok: false, lastErr: chrome.runtime.lastError.message });
+        } else {
+          finish(resp || { ok: false });
+        }
+      });
+    } catch (e) {
+      clearTimeout(timer);
+      finish({ ok: false, error: e?.message });
+    }
+  });
+}
+
 async function clickGeminiSend(editor, initialCount = 0) {
   const cleanEditorText = () => (editor.innerText || '').replace(/[\u200B-\u200D\uFEFF]/g, '').trim();
   const initialEditorLen = cleanEditorText().length;
@@ -1131,14 +1180,8 @@ async function clickGeminiSend(editor, initialCount = 0) {
   let lastBtn = null;
   let lastDisabled = true;
   let clickAttempts = 0;
-  if (typeof document !== 'undefined' && document.visibilityState !== 'visible' && typeof chrome !== 'undefined' && chrome.runtime && typeof chrome.runtime.sendMessage === 'function') {
-    await new Promise((resolve) => {
-      try {
-        chrome.runtime.sendMessage({ type: 'ACTIVATE_WORKER_TAB' }, () => resolve());
-      } catch {
-        resolve();
-      }
-    });
+  if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+    await sendRuntimeMessageSafe({ type: 'ACTIVATE_WORKER_TAB' }, 1500);
     await sleep(250);
   }
   cleanEditorZeroWidthNodes(editor);
@@ -1163,26 +1206,14 @@ async function clickGeminiSend(editor, initialCount = 0) {
       let mainClickRes = null;
       if (!submittedVia) {
         // Fallback to MAIN-world pointer + native click in case Angular/Zone ignored isolated-world click
-        mainClickRes = await new Promise((resolve) => {
-          try {
-            chrome.runtime.sendMessage({ type: 'EXECUTE_MAIN_WORLD_ATTACH', text: '', mode: 'click_send' }, (r) => resolve(r || { lastErr: chrome.runtime?.lastError?.message }));
-          } catch (e) {
-            resolve({ error: e?.message });
-          }
-        });
+        mainClickRes = await sendRuntimeMessageSafe({ type: 'EXECUTE_MAIN_WORLD_ATTACH', text: '', mode: 'click_send' }, 2000);
         await sleep(350);
         if (isSubmitted()) submittedVia = 'main_click';
       }
       let mainEnterRes = null;
       if (!submittedVia) {
         // Fallback to MAIN-world Enter on editor inside the loop before giving up
-        mainEnterRes = await new Promise((resolve) => {
-          try {
-            chrome.runtime.sendMessage({ type: 'EXECUTE_MAIN_WORLD_ATTACH', text: '', mode: 'main_enter' }, (r) => resolve(r || { lastErr: chrome.runtime?.lastError?.message }));
-          } catch (e) {
-            resolve({ error: e?.message });
-          }
-        });
+        mainEnterRes = await sendRuntimeMessageSafe({ type: 'EXECUTE_MAIN_WORLD_ATTACH', text: '', mode: 'main_enter' }, 2000);
         await sleep(350);
         if (isSubmitted()) submittedVia = 'main_enter';
       }
@@ -1192,19 +1223,13 @@ async function clickGeminiSend(editor, initialCount = 0) {
         try { btn.scrollIntoView({ block: 'center', inline: 'center' }); } catch {}
         const br = btn.getBoundingClientRect();
         const er = editor.getBoundingClientRect ? editor.getBoundingClientRect() : { left: 0, top: 0, width: 0, height: 0 };
-        cdpSendRes = await new Promise((resolve) => {
-          try {
-            chrome.runtime.sendMessage({
-              type: 'EXECUTE_CDP_SEND',
-              x: br.width > 0 ? br.left + br.width / 2 : 0,
-              y: br.height > 0 ? br.top + br.height / 2 : 0,
-              editorX: er.width > 0 ? er.left + er.width / 2 : 0,
-              editorY: er.height > 0 ? er.top + er.height / 2 : 0
-            }, (r) => resolve(r || { lastErr: chrome.runtime?.lastError?.message }));
-          } catch (e) {
-            resolve({ error: e?.message });
-          }
-        });
+        cdpSendRes = await sendRuntimeMessageSafe({
+          type: 'EXECUTE_CDP_SEND',
+          x: br.width > 0 ? br.left + br.width / 2 : 0,
+          y: br.height > 0 ? br.top + br.height / 2 : 0,
+          editorX: er.width > 0 ? er.left + er.width / 2 : 0,
+          editorY: er.height > 0 ? er.top + er.height / 2 : 0
+        }, 2500);
         await sleep(350);
         if (isSubmitted() || (cdpSendRes && cdpSendRes.ok)) submittedVia = cdpSendRes?.method || 'cdp_trusted';
       }
@@ -1255,22 +1280,7 @@ async function clickGeminiSend(editor, initialCount = 0) {
 }
 
 async function recoverAndRetryGeminiSend(editor, initialCount, opts = {}) {
-  const sendRuntimeMsg = opts.sendRuntimeMessage || ((msg) => new Promise((resolve) => {
-    try {
-      if (typeof chrome !== 'undefined' && chrome.runtime && typeof chrome.runtime.sendMessage === 'function') {
-        const timer = setTimeout(() => resolve({ ok: false, timeout: true }), 1200);
-        chrome.runtime.sendMessage(msg, (resp) => {
-          clearTimeout(timer);
-          if (chrome.runtime.lastError) resolve({ ok: false });
-          else resolve(resp || { ok: false });
-        });
-      } else {
-        resolve({ ok: false });
-      }
-    } catch {
-      resolve({ ok: false });
-    }
-  }));
+  const sendRuntimeMsg = opts.sendRuntimeMessage || ((msg) => sendRuntimeMessageSafe(msg, 1200));
   const waitFn = opts.sleepFn || sleep;
   const retrySendFn = opts.clickSendFn || clickGeminiSend;
 
@@ -1365,10 +1375,9 @@ async function startFreshGeminiChatIfNeeded(consultation) {
   const tempResult = await enableGeminiTemporaryChatIfNeeded(consultation);
   const isHomeUrl = /gemini\.google\.com(?:\/u\/\d+)?\/app\/?(?:\?.*)?$/i.test(window.location.href);
   if (!isContinue && (!isHomeUrl || getGeminiResponses().length > 0)) {
-    const newChatBtn = Array.from(document.querySelectorAll('a[href="/app"], button[aria-label*="New chat" i], button[data-test-id="new-chat-button"]')).find(isElementVisible);
+    const newChatBtn = Array.from(document.querySelectorAll('button[aria-label*="New chat" i], button[data-test-id="new-chat-button"], a[href="/app"]')).find(isElementVisible);
     if (newChatBtn) {
       pointerClick(newChatBtn);
-      try { newChatBtn.click(); } catch {}
       const start = Date.now();
       while (Date.now() - start < 3500) {
         if (getGeminiResponses().length === 0 && queryFirstVisible(GEMINI_SELECTORS.editor)) {
@@ -1395,7 +1404,7 @@ async function selectNeonThinkingLevel(level = 'medium', pickerBtn = null) {
   if (!['low', 'medium', 'high'].includes(norm)) return { skipped: true };
   remoteTrace(`Checking Neon thinking level UI control for "${norm.toUpperCase()}"...`);
 
-  // Strictly scope to secondary effort toggle buttons inside composer footer; NEVER click model picker or "Show thinking"
+  // 1. Check for standalone secondary effort toggle button inside composer footer
   const effortBtn = Array.from(document.querySelectorAll('button, [role="button"]')).find(b => {
     if (!isElementVisible(b) || b === pickerBtn) return false;
     const label = (b.getAttribute('aria-label') || '').toLowerCase();
@@ -1407,33 +1416,170 @@ async function selectNeonThinkingLevel(level = 'medium', pickerBtn = null) {
     return /^(low|medium|high)$/i.test(txt);
   });
 
-  if (!effortBtn) {
-    remoteTrace(`No separate Low/Medium/High UI toggle visible for Neon; effort="${norm}" recorded.`);
+  if (effortBtn) {
+    const currentTxt = (effortBtn.innerText || effortBtn.getAttribute('aria-label') || '').toLowerCase();
+    if (new RegExp(`\\b${norm}\\b`, 'i').test(currentTxt)) {
+      return { appliedInUi: true, level: norm, alreadyActive: true };
+    }
+    pointerClick(effortBtn);
+    await sleep(250);
+    const opt = Array.from(document.querySelectorAll(GEMINI_SELECTORS.modelOptions.join(', '))).find(el => {
+      if (!isElementVisible(el)) return false;
+      const first = (el.innerText || el.getAttribute('aria-label') || '').split(/\r?\n/)[0].trim().toLowerCase();
+      return first === norm;
+    });
+    if (opt) {
+      pointerClick(opt);
+      await sleep(220);
+      if (isElementVisible(opt)) {
+        try { opt.click(); } catch {}
+        await sleep(200);
+      }
+      remoteTrace(`Switched UI Neon thinking level to "${norm.toUpperCase()}".`);
+      return { appliedInUi: true, level: norm };
+    }
+    try { document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true })); } catch {}
+  }
+
+  // 2. Open the main Neon model/mode picker menu and inspect for inline or submenu thinking level controls
+  const activePicker = pickerBtn || findGeminiModelPicker();
+  if (!activePicker) {
+    remoteTrace(`No Neon picker/effort UI toggle visible; effort="${norm}" recorded.`);
     return { appliedInUi: false, level: norm };
   }
 
-  const currentTxt = (effortBtn.innerText || effortBtn.getAttribute('aria-label') || '').toLowerCase();
-  if (new RegExp(`\\b${norm}\\b`, 'i').test(currentTxt)) {
-    return { appliedInUi: true, level: norm, alreadyActive: true };
+  const getOverlayItems = () => {
+    const sels = [
+      '.cdk-overlay-container [role="menuitem"]',
+      '.cdk-overlay-container [role="menuitemradio"]',
+      '.cdk-overlay-container [role="option"]',
+      '.cdk-overlay-container button',
+      '.cdk-overlay-container [role="button"]',
+      'bard-mode-switcher [role="menuitem"]',
+      'bard-mode-switcher [role="option"]',
+      '[role="menu"] [role="menuitem"]',
+      '[role="menu"] [role="menuitemradio"]',
+      '[role="listbox"] [role="option"]'
+    ].join(', ');
+    return Array.from(document.querySelectorAll(sels)).filter(isElementVisible);
+  };
+
+  const describeItems = (els) => els.slice(0, 14).map(el => ({
+    tag: el.tagName,
+    role: el.getAttribute('role') || '',
+    aria: (el.getAttribute('aria-label') || '').slice(0, 40),
+    checked: el.getAttribute('aria-checked') || el.getAttribute('aria-selected') || '',
+    txt: (el.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 48)
+  }));
+
+  try {
+    const pickerRect = activePicker.getBoundingClientRect ? activePicker.getBoundingClientRect() : null;
+    remoteTrace(`Neon picker target: html=${String(activePicker.outerHTML || '').replace(/\s+/g, ' ').slice(0, 220)} rect=${JSON.stringify(pickerRect)}`);
+    const cdpClickEl = async (el) => {
+      if (!el) return null;
+      const r = el.getBoundingClientRect ? el.getBoundingClientRect() : { left: 0, top: 0, width: 0, height: 0 };
+      if (!r || r.width <= 0 || r.height <= 0) return null;
+      return await sendRuntimeMessageSafe({
+        type: 'EXECUTE_CDP_SEND',
+        clickOnly: true,
+        x: r.left + r.width / 2,
+        y: r.top + r.height / 2
+      }, 1500);
+    };
+
+    const clickMenuOnce = async (el, settleMs = 350, beforeCount = 0) => {
+      if (!el) return [];
+      pointerClick(el);
+      await sleep(settleMs);
+      let found = getOverlayItems();
+      if (found.length > beforeCount) return found;
+      if (el.getAttribute && el.getAttribute('aria-expanded') !== 'true') {
+        try { el.click(); } catch {}
+        await sleep(settleMs);
+        found = getOverlayItems();
+        if (found.length > beforeCount) return found;
+      }
+      await cdpClickEl(el);
+      await sleep(settleMs);
+      return getOverlayItems();
+    };
+
+    let items = getOverlayItems();
+    if (items.length > 0 && activePicker.getAttribute && activePicker.getAttribute('aria-expanded') !== 'true') {
+      // Dismiss any unrelated stale overlay (e.g., Skills/Tools drawer) before opening the model picker
+      try { document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true })); } catch {}
+      await sleep(160);
+      items = [];
+    }
+    if (items.length === 0) {
+      items = await clickMenuOnce(activePicker, 350, 0);
+    }
+    if (items.length === 0) {
+      const rawOvText = (document.querySelector('.cdk-overlay-container')?.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 200);
+      const swHtml = (activePicker.closest?.('bard-mode-switcher, .input-area')?.innerHTML || '').replace(/\s+/g, ' ').slice(0, 320);
+      remoteTrace(`Neon picker overlay empty: expanded=${activePicker.getAttribute('aria-expanded')} overlayText=${JSON.stringify(rawOvText)} sw=${JSON.stringify(swHtml)}`);
+    }
+    remoteTrace(`Neon picker overlay items=${JSON.stringify(describeItems(items))}`);
+
+    const findLevelItem = (list) => list.find(el => {
+      const t = (el.innerText || el.getAttribute('aria-label') || '').replace(/[\uE000-\uF8FF]/g, '').trim().toLowerCase();
+      const first = t.split(/\r?\n/)[0].trim();
+      return first === norm || new RegExp(`^${norm}\\b`).test(first);
+    });
+
+    let matchedLevel = findLevelItem(items);
+    if (!matchedLevel) {
+      const levelTrigger = items.find(el => {
+        const t = (el.innerText || el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim().toLowerCase();
+        return /thinking\s*level|reasoning\s*level|thinking\s*budget/i.test(t);
+      });
+      if (levelTrigger) {
+        remoteTrace(`Opening Neon thinking-level trigger: "${(levelTrigger.innerText || '').replace(/\s+/g, ' ').trim()}"`);
+        try { levelTrigger.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true })); } catch {}
+        pointerClick(levelTrigger);
+        await sleep(350);
+        let subItems = getOverlayItems();
+        if (!findLevelItem(subItems) && subItems.length <= items.length) {
+          try { levelTrigger.click(); } catch {}
+          await sleep(250);
+          subItems = getOverlayItems();
+        }
+        if (!findLevelItem(subItems) && subItems.length <= items.length) {
+          await cdpClickEl(levelTrigger);
+          await sleep(250);
+          subItems = getOverlayItems();
+        }
+        remoteTrace(`Neon thinking submenu items=${JSON.stringify(describeItems(subItems))}`);
+        matchedLevel = findLevelItem(subItems);
+      }
+    }
+
+    if (matchedLevel) {
+      const alreadyChecked = matchedLevel.getAttribute('aria-checked') === 'true'
+        || matchedLevel.getAttribute('aria-selected') === 'true';
+      if (!alreadyChecked) {
+        pointerClick(matchedLevel);
+        await sleep(250);
+        if (isElementVisible(matchedLevel)) {
+          try { matchedLevel.click(); } catch {}
+          await sleep(200);
+        }
+        if (isElementVisible(matchedLevel)) {
+          await cdpClickEl(matchedLevel);
+          await sleep(200);
+        }
+      }
+      remoteTrace(`Switched UI Neon thinking level inside picker to "${norm.toUpperCase()}".`);
+      return { appliedInUi: true, level: norm };
+    }
+  } catch (e) {
+    remoteTrace(`Neon picker thinking-level probe error: ${e?.message || e}`);
+  } finally {
+    try { document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true })); } catch {}
+    await sleep(120);
   }
 
-  pointerClick(effortBtn);
-  await sleep(250);
-  const opt = Array.from(document.querySelectorAll(GEMINI_SELECTORS.modelOptions.join(', '))).find(el => {
-    if (!isElementVisible(el)) return false;
-    const first = (el.innerText || el.getAttribute('aria-label') || '').split(/\r?\n/)[0].trim().toLowerCase();
-    return first === norm;
-  });
-
-  if (opt) {
-    pointerClick(opt);
-    try { opt.click(); } catch {}
-    await sleep(200);
-    remoteTrace(`Switched UI Neon thinking level to "${norm.toUpperCase()}".`);
-    return { appliedInUi: true, level: norm };
-  }
-
-  try { document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true })); } catch {}
+  remoteTrace(`No Low/Medium/High UI toggle matched inside Neon picker; effort="${norm}" recorded.`);
   return { appliedInUi: false, level: norm };
 }
 
@@ -1467,6 +1613,10 @@ async function executeGeminiConsultation(consultation) {
         chatUrl: window.location.href
       };
     }
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+      await sendRuntimeMessageSafe({ type: 'ACTIVATE_WORKER_TAB' }, 1500);
+      await sleep(250);
+    }
     const tempActive = await startFreshGeminiChatIfNeeded(consultation);
 
     const targetModel = consultation.modelPreference || 'Neon';
@@ -1491,7 +1641,7 @@ async function executeGeminiConsultation(consultation) {
     const targetLevel = modelCheck.usedFallbackModel === 'Neon' && targetModel === 'Fast'
       ? 'low'
       : (consultation.thinkingLevel || consultation.reasoningEffort || 'medium');
-    await selectNeonThinkingLevel(targetLevel, findGeminiModelPicker());
+    const effortResult = await selectNeonThinkingLevel(targetLevel, findGeminiModelPicker());
 
     let editor = null;
     for (let i = 0; i < 40; i++) {
@@ -1508,29 +1658,34 @@ async function executeGeminiConsultation(consultation) {
     const initialCount = existingResponses.length;
     const baselineLastEl = initialCount > 0 ? existingResponses[initialCount - 1] : null;
     const baselineLastText = baselineLastEl ? extractGeminiAnswerText(baselineLastEl) : '';
-    if (isContinue && consultation.retryAfterStall && typeof consultation.expectedPriorCount === 'number' && initialCount > consultation.expectedPriorCount) {
+    if ((isContinue || consultation.retryInPlace) && (consultation.retryAfterStall || consultation.retryInPlace) && typeof consultation.expectedPriorCount === 'number' && initialCount > consultation.expectedPriorCount) {
       const reloadedResponses = getGeminiResponses();
       const latestReloaded = reloadedResponses[reloadedResponses.length - 1];
       const reloadedTxt = extractGeminiAnswerText(latestReloaded);
-      if (hasCompleteGeminiActionToolbar(latestReloaded) && reloadedTxt.length >= 160 && !classifyGeminiErrorText(reloadedTxt).isError) {
-        remoteTrace(`Recovered already-completed Turn-2 response after reload (len=${reloadedTxt.length}, resp=${initialCount}/${consultation.expectedPriorCount})`);
+      const minLen = consultation.retryAfterStall ? 160 : 20;
+      if (hasCompleteGeminiActionToolbar(latestReloaded) && reloadedTxt.length >= minLen && !classifyGeminiErrorText(reloadedTxt).isError) {
+        remoteTrace(`Recovered already-completed response after reload (len=${reloadedTxt.length}, resp=${initialCount}/${consultation.expectedPriorCount})`);
         return {
           success: true,
           responseText: reloadedTxt,
           chatUrl: window.location.href,
-          observedModel: modelCheck.selected || modelCheck.usedFallbackModel || targetModel
+          observedModel: modelCheck.selected || modelCheck.usedFallbackModel || targetModel,
+          observedEffort: effortResult?.level || targetLevel,
+          effortAppliedInUi: Boolean(effortResult?.appliedInUi)
         };
       }
     }
-    if (typeof document !== 'undefined' && document.visibilityState !== 'visible' && typeof chrome !== 'undefined' && chrome.runtime && typeof chrome.runtime.sendMessage === 'function') {
-      const actRes = await new Promise((resolve) => {
-        try { chrome.runtime.sendMessage({ type: 'ACTIVATE_WORKER_TAB' }, (r) => resolve(r || {})); } catch { resolve({}); }
-      });
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+      const actRes = await sendRuntimeMessageSafe({ type: 'ACTIVATE_WORKER_TAB' }, 1500);
       await sleep(300);
       remoteTrace(`Pre-inject activate: vis=${document.visibilityState} focus=${typeof document.hasFocus === 'function' ? document.hasFocus() : null} act=${JSON.stringify(actRes)}`);
     }
+    const existingUserQueries = document.querySelectorAll('user-query, [data-test-id="user-query"], .query-text, .user-query-container').length;
+    const promptToInject = (consultation.retryInPlace && existingUserQueries > 0)
+      ? 'Please answer the message above directly.'
+      : (consultation.question || '');
     remoteTrace(`Editor ready. Initial responses=${initialCount}. Injecting payload...`);
-    await injectGeminiPayload(editor, consultation.question || '');
+    await injectGeminiPayload(editor, promptToInject);
     await sleep(750);
 
     remoteTrace('Clicking Send button...');
@@ -1567,13 +1722,19 @@ async function executeGeminiConsultation(consultation) {
       result.chatUrl = result.chatUrl || window.location.href;
       const pickerBtn = typeof findGeminiModelPicker === 'function' ? findGeminiModelPicker() : null;
       result.observedModel = modelCheck.selected || modelCheck.usedFallbackModel || (pickerBtn && (pickerBtn.innerText || pickerBtn.getAttribute('aria-label') || '').trim()) || targetModel;
+      result.observedEffort = effortResult?.level || targetLevel;
+      result.effortAppliedInUi = Boolean(effortResult?.appliedInUi);
     } else if (result && result.transientError && !isContinue) {
       // Wait briefly for Gemini sidebar/URL persistence and delete Turn-1 error chat immediately
       await sleep(600);
-      const errId = parseGeminiChatId(result.chatUrl || window.location.href);
+      const errUrl = result.chatUrl || (typeof window !== 'undefined' && window.location ? window.location.href : '');
+      const errId = parseGeminiChatId(errUrl);
       if (errId) {
         result.cleanedDeadChat = await attemptDeleteCurrentGeminiChat(errId);
         remoteTrace(`Turn-1 failed Gemini chat cleanup (${errId}): ${result.cleanedDeadChat}`);
+      }
+      if (!result.cleanedDeadChat && errUrl) {
+        result.chatUrl = errUrl;
       }
     }
 
@@ -1609,18 +1770,24 @@ async function attemptDeleteCurrentGeminiChat(explicitChatId = null) {
       )).find(el => (typeof isElementVisible === 'function' ? isElementVisible(el) : true));
       if (menuToggle) {
         clickNode(menuToggle);
-        await sleep(350);
-        links = Array.from(document.querySelectorAll('a[href*="/app/"]'));
-        matchLink = links.find(a => String(a.getAttribute?.('href') || a.href || '').includes(targetId));
+        for (let i = 0; i < 6 && !matchLink; i++) {
+          await sleep(150);
+          links = Array.from(document.querySelectorAll('a[href*="/app/"]'));
+          matchLink = links.find(a => String(a.getAttribute?.('href') || a.href || '').includes(targetId));
+        }
       }
     }
     let dotsBtn = null;
     if (matchLink) {
-      const row = matchLink.closest?.('li, [role="listitem"], div') || matchLink.parentElement;
+      const row = matchLink.closest?.('li, [role="listitem"], .conversation, div') || matchLink.parentElement;
       if (row) {
+        try { row.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true })); } catch {}
+        try { row.dispatchEvent(new MouseEvent('mouseover', { bubbles: true })); } catch {}
+        try { matchLink.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true })); } catch {}
+        await sleep(120);
         dotsBtn = Array.from(row.querySelectorAll('button, [role="button"]')).find(b => {
           const lbl = `${b.getAttribute?.('aria-label') || ''} ${b.getAttribute?.('data-test-id') || ''} ${b.innerText || ''}`.toLowerCase();
-          return b !== matchLink && (/more|option|menu|action/.test(lbl) || lbl.trim() === '⋮' || lbl.trim() === '...');
+          return b !== matchLink && (/more|option|menu|action/.test(lbl) || b.getAttribute?.('aria-haspopup') === 'menu' || lbl.trim() === '⋮' || lbl.trim() === '...');
         }) || row.querySelector('button');
       }
     }
@@ -1632,24 +1799,28 @@ async function attemptDeleteCurrentGeminiChat(explicitChatId = null) {
     if (!dotsBtn) return false;
 
     clickNode(dotsBtn);
-    await sleep(250);
-
-    const menuItems = Array.from(document.querySelectorAll('[role="menuitem"], [role="menuitemradio"], button, div[role="button"]'));
-    const deleteOpt = menuItems.find(el => {
-      const t = (el.innerText || el.getAttribute?.('aria-label') || '').trim().toLowerCase();
-      return t === 'delete' || t === 'delete chat' || t.startsWith('delete ');
-    });
+    let deleteOpt = null;
+    for (let i = 0; i < 5 && !deleteOpt; i++) {
+      await sleep(140);
+      const menuItems = Array.from(document.querySelectorAll('.cdk-overlay-container [role="menuitem"], .cdk-overlay-container [role="menuitemradio"], .cdk-overlay-container button, [role="menuitem"], [role="menuitemradio"], button, div[role="button"]'));
+      deleteOpt = menuItems.find(el => {
+        const t = (el.innerText || el.getAttribute?.('aria-label') || '').trim().toLowerCase();
+        return t === 'delete' || t === 'delete chat' || t.startsWith('delete ');
+      });
+    }
     if (!deleteOpt) return false;
 
     clickNode(deleteOpt);
-    await sleep(250);
-
-    const confirmBtn = Array.from(document.querySelectorAll(
-      '[role="dialog"] button, [role="alertdialog"] button, [data-test-id="confirm-button"], button'
-    )).find(b => {
-      const t = (b.innerText || '').trim().toLowerCase();
-      return b !== deleteOpt && (t === 'delete' || t === 'confirm' || t === 'delete chat');
-    });
+    let confirmBtn = null;
+    for (let i = 0; i < 5 && !confirmBtn; i++) {
+      await sleep(140);
+      confirmBtn = Array.from(document.querySelectorAll(
+        '[role="dialog"] button, [role="alertdialog"] button, [data-test-id="confirm-button"], button'
+      )).find(b => {
+        const t = (b.innerText || '').trim().toLowerCase();
+        return b !== deleteOpt && (t === 'delete' || t === 'confirm' || t === 'delete chat');
+      });
+    }
     if (confirmBtn) {
       clickNode(confirmBtn);
       await sleep(250);

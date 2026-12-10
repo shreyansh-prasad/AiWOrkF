@@ -92,7 +92,7 @@ export function formatProviderHealthAlert({
 /**
  * Extracts explicit numbered items or named subsections requested in goal/deliverable (e.g. "(1) A, (2) B, (3) C").
  */
-function isTurn1NegationResponse(text = '') {
+export function isTurn1NegationResponse(text = '') {
   const clean = String(text || '').trim();
   if (!clean || clean.length > 1400) return false;
   if (/```[\s\S]*```/.test(clean) && clean.length > 500) return false;

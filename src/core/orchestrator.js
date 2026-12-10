@@ -486,7 +486,7 @@ export async function consultDual(options = {}) {
               filesTouched: files.length || compiledFiles.length || 1,
               estimatedTokens: provEstTokens,
               mode,
-              hasOracle: mode === 'edit'
+              hasOracle: options.hasOracle !== undefined ? Boolean(options.hasOracle) : true
             }).toLowerCase()
           : routeEffort({
               text: targetGoal,
@@ -759,7 +759,7 @@ export async function runTask(options = {}) {
     const baselineEffort = explicitEffort
       ? String(explicitEffort).toLowerCase()
       : (currentProvider === 'gemini'
-          ? routeNeonEffort({ text: effectiveGoal, filesTouched: files.length, estimatedTokens: estimateTokens(effectiveGoal), mode, hasOracle: mode === 'edit' }).toLowerCase()
+          ? routeNeonEffort({ text: effectiveGoal, filesTouched: files.length, estimatedTokens: estimateTokens(effectiveGoal), mode, hasOracle: options.hasOracle !== undefined ? Boolean(options.hasOracle) : true }).toLowerCase()
           : computeClaudeBaseline());
     quotaPlan = selectQuotaAwarePlan({
       provider: currentProvider,
@@ -856,7 +856,7 @@ export async function runTask(options = {}) {
     : (explicitEffort
         ? String(explicitEffort).toLowerCase()
         : (currentProvider === 'gemini'
-            ? routeNeonEffort({ text: effectiveGoal, filesTouched: files.length, estimatedTokens, mode, hasOracle: mode === 'edit' }).toLowerCase()
+            ? routeNeonEffort({ text: effectiveGoal, filesTouched: files.length, estimatedTokens, mode, hasOracle: options.hasOracle !== undefined ? Boolean(options.hasOracle) : true }).toLowerCase()
             : computeClaudeBaseline()));
   const resolvedModelPref = options.modelPreference || quotaPlan?.modelPreference || (currentProvider === 'gemini' ? 'Neon' : undefined);
   const shouldForceNewChat = Boolean(forceNewChat || quotaPlan?.recommendNewChat);
@@ -880,7 +880,7 @@ export async function runTask(options = {}) {
     const parallelProviders = ['claude', 'gemini'];
     const requests = parallelProviders.map(async (p) => {
       const pEffort = explicitEffort || (p === 'gemini'
-        ? routeNeonEffort({ text: effectiveGoal, filesTouched: files.length, estimatedTokens, mode, hasOracle: mode === 'edit' }).toLowerCase()
+        ? routeNeonEffort({ text: effectiveGoal, filesTouched: files.length, estimatedTokens, mode, hasOracle: options.hasOracle !== undefined ? Boolean(options.hasOracle) : true }).toLowerCase()
         : computeClaudeBaseline());
       const res = await dispatch({
         question: compiledPrompt,
@@ -888,7 +888,7 @@ export async function runTask(options = {}) {
         mode,
         rawUserPrompt: rawUserPrompt || undefined,
         allowVerbatim,
-        forceNewChat: forceNewChat || (!sessionKey && !taskId),
+        forceNewChat: Boolean(forceNewChat),
         sessionKey: sessionKey || undefined,
         taskId: taskId || undefined,
         parallel: true,
@@ -920,7 +920,7 @@ export async function runTask(options = {}) {
         mode,
         rawUserPrompt: rawUserPrompt || undefined,
         allowVerbatim,
-        forceNewChat: shouldForceNewChat || (!sessionKey && !taskId),
+        forceNewChat: shouldForceNewChat,
         sessionKey: sessionKey || undefined,
         taskId: taskId || undefined,
         sensitive: Boolean(options.sensitive),
@@ -945,7 +945,7 @@ export async function runTask(options = {}) {
       mode,
       rawUserPrompt: rawUserPrompt || undefined,
       allowVerbatim,
-      forceNewChat: resumeConsultationId ? false : (shouldForceNewChat || (!sessionKey && !taskId)),
+      forceNewChat: resumeConsultationId ? false : shouldForceNewChat,
       resumeConsultationId,
       sessionKey: sessionKey || undefined,
       taskId: taskId || undefined,

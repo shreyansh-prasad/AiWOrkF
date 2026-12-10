@@ -178,7 +178,11 @@ async function sendTrustedInputViaDebugger(tabId, opts = {}) {
       await cmd('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, button: 'none', clickCount: 0 });
       await cmd('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', buttons: 1, clickCount: 1 });
       await cmd('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', buttons: 0, clickCount: 1 });
-      await new Promise(r => setTimeout(r, 420));
+      await new Promise(r => setTimeout(r, opts.clickOnly ? 320 : 420));
+    }
+
+    if (opts.clickOnly) {
+      return { ok: true, method: 'cdp_click_only' };
     }
 
     const checkCleared = async () => {
@@ -768,7 +772,7 @@ async function handleConsultation(consultation) {
     }
     remoteBgTrace(`[${provider}] Dispatch finished for ${consultation.id}: success=${!!(result && result.success)} error=${(result && result.error) || 'none'}`);
 
-    // Recover cleanly from server-side transient errors (up to 2 fast spaced retries for empty_response / banner errors; 1 retry for stream stalls)
+    // Recover cleanly from server-side transient errors (max 1 retry; 0 retries for smoke/fan-out probes; prefer in-place retry when chatUrl survived)
     const dispatchStartMs = Date.now();
     let serverRetries = 0;
     const isRetryableTransient = (res) => Boolean(
@@ -781,14 +785,27 @@ async function handleConsultation(consultation) {
       res.errorClass !== 'auth_required' &&
       !/browser_send_failed|no_send_button|safety timeout/i.test(res.error || '')
     );
+    const noRetry = isSmokeTestConsultation(consultation)
+      || consultation.retries === 0
+      || (consultation.contextSnapshot && consultation.contextSnapshot.retries === 0);
+    const isEphemeralConsult = Boolean(
+      consultation.ephemeral
+      || (consultation.contextSnapshot && consultation.contextSnapshot.ephemeral)
+    );
     while (isRetryableTransient(result)) {
       const wasStall = /stream stalled/i.test(result.error || '');
-      const allowedRetries = wasStall ? 1 : 2;
+      const allowedRetries = noRetry ? 0 : 1;
       if (serverRetries >= allowedRetries || (Date.now() - dispatchStartMs) > 150000) break;
       serverRetries++;
-      const retryUrl = isContinue && (result.chatUrl || targetChatUrl) ? (result.chatUrl || targetChatUrl) : cfg.newUrl;
-      const retryWaitMs = isContinue ? 7000 : (serverRetries === 1 ? 6000 : 8000);
-      remoteBgTrace(`[${provider}] Transient server error (${result.error}); waiting ${retryWaitMs}ms for retry #${serverRetries} (${retryUrl})`);
+      const existingUrl = result.chatUrl || targetChatUrl;
+      const canRetryInPlace = Boolean(
+        existingUrl
+        && !result.cleanedDeadChat
+        && (isContinue || (!isEphemeralConsult && !cfg.isNewUrl(existingUrl)))
+      );
+      const retryUrl = canRetryInPlace ? existingUrl : cfg.newUrl;
+      const retryWaitMs = canRetryInPlace ? 7000 : 6000;
+      remoteBgTrace(`[${provider}] Transient server error (${result.error}); waiting ${retryWaitMs}ms for retry #${serverRetries} (inPlace=${canRetryInPlace}, ${retryUrl})`);
       await new Promise(r => setTimeout(r, retryWaitMs));
       if (providerTab.id != null && chrome.tabs && typeof chrome.tabs.update === 'function') {
         await chrome.tabs.update(providerTab.id, { url: retryUrl }).catch(() => {});
@@ -804,9 +821,10 @@ async function handleConsultation(consultation) {
         providerTab.id,
         {
           ...consultation,
-          forceNewChat: !isContinue,
-          continueChat: isContinue,
-          chatUrl: isContinue ? retryUrl : undefined,
+          forceNewChat: !canRetryInPlace,
+          continueChat: canRetryInPlace,
+          retryInPlace: canRetryInPlace && !isContinue,
+          chatUrl: canRetryInPlace ? retryUrl : undefined,
           retryAfterStall: wasStall,
           expectedPriorCount: typeof result.initialCount === 'number' ? result.initialCount : undefined
         },
@@ -875,8 +893,11 @@ async function handleConsultation(consultation) {
             provider,
             engine: provider === 'gemini' ? `gemini-${String(consultation.modelPreference || 'neon').toLowerCase()}-${effort}` : `claude-sonnet-5.5-${effort}`,
             observedModel: result.observedModel || null,
+            observedEffort: result.observedEffort || effort || null,
+            effortAppliedInUi: result.effortAppliedInUi !== undefined ? Boolean(result.effortAppliedInUi) : undefined,
             chatUrl: result.chatUrl || providerTab.url || null,
             threadId: consultation.threadId || null,
+            threadKey: (consultation.contextSnapshot && consultation.contextSnapshot.threadKey) || consultation.threadKey || null,
             completedAt: new Date().toISOString(),
             groupAssignment: result.groupResult || null
           }
@@ -1365,7 +1386,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       x: msg.x,
       y: msg.y,
       editorX: msg.editorX,
-      editorY: msg.editorY
+      editorY: msg.editorY,
+      clickOnly: Boolean(msg.clickOnly)
     })
       .then((res) => sendResponse(res))
       .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
@@ -1450,15 +1472,35 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           }
           if (pasteMode === 'inline_paste') {
             const cleanPayload = String(payloadText || '').replace(/[\u200B-\u200D\uFEFF]/g, '');
-            dt.setData('text/plain', cleanPayload);
             if (ed) {
               ed.focus();
-              if ((ed.innerText || '').replace(/[\u200B-\u200D\uFEFF]/g, '').trim().length > 0) {
+              while (ed.firstChild) ed.removeChild(ed.firstChild);
+              if (cleanPayload.length > 2000) {
+                const frag = document.createDocumentFragment();
+                const lines = cleanPayload.split(/\r?\n/);
+                for (const line of lines) {
+                  const p = document.createElement('p');
+                  if (line.length > 0) p.appendChild(document.createTextNode(line));
+                  else p.appendChild(document.createElement('br'));
+                  frag.appendChild(p);
+                }
+                ed.appendChild(frag);
+                if (ed.classList) ed.classList.remove('ql-blank');
                 try {
-                  document.execCommand('selectAll', false, null);
+                  const sel = window.getSelection();
+                  const r = document.createRange();
+                  r.selectNodeContents(ed);
+                  r.collapse(false);
+                  sel.removeAllRanges();
+                  sel.addRange(r);
+                  document.execCommand('insertText', false, ' ');
                   document.execCommand('delete', false, null);
                 } catch {}
+                ed.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertFromPaste', data: cleanPayload.slice(-32) }));
+                ed.dispatchEvent(new Event('change', { bubbles: true }));
+                return { ok: true, method: 'inline_fragment', edLen: (ed.innerText || '').replace(/[\u200B-\u200D\uFEFF]/g, '').trim().length };
               }
+              dt.setData('text/plain', cleanPayload);
               ed.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
               const afterLen = (ed.innerText || '').replace(/[\u200B-\u200D\uFEFF]/g, '').trim().length;
               if (afterLen < Math.min(cleanPayload.length, 16)) {

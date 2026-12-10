@@ -3,8 +3,8 @@ import assert from 'node:assert';
 import fs from 'node:fs';
 import vm from 'node:vm';
 import path from 'node:path';
-import { initDatabase, closeDatabase } from '../src/storage/db.js';
-import { getActiveThread, getActiveWorkspaceThread, recordThreadTurn, retireThread, decideChatLifecycle, classifyEphemeralPolicy } from '../src/storage/threads.js';
+import { initDatabase, closeDatabase, getDatabase } from '../src/storage/db.js';
+import { getActiveThread, getActiveWorkspaceThread, recordThreadTurn, retireThread, decideChatLifecycle, classifyEphemeralPolicy, deriveScopeKey, deriveWorkspaceThreadId } from '../src/storage/threads.js';
 import { RemoteMCPServer } from '../src/mcp/remote-server.js';
 import { runTask, consultDual } from '../src/core/orchestrator.js';
 
@@ -520,5 +520,345 @@ test('Automatic NEW vs SAME Chat Lifecycle Policy', async (t) => {
     assert.strictEqual(abortGem.success, false);
     assert.strictEqual(abortGem.errorClass, 'permanent');
     assert.match(abortGem.error, /sensitive_temporary_chat_unavailable/);
+  });
+
+  await t.test('7. Scoped mini-chats, generational rotation, 4-scope LRU cap, sprawl breaker, orchestrator reuse, and background in-place retries (T1..T10)', async () => {
+    const db = getDatabase();
+    const ws = path.resolve('C:/Projects/bk_scope_test');
+
+    // T1: deriveScopeKey normalization across OS separators & file depths
+    assert.strictEqual(deriveScopeKey(['src/core/orchestrator.js', 'src/core/effort-router.js'], ws), 'src/core');
+    assert.strictEqual(deriveScopeKey([`${ws}\\extension\\gemini-content.js`], ws), 'extension');
+    assert.strictEqual(deriveScopeKey(['README.md'], ws), '_root');
+    assert.strictEqual(deriveScopeKey([], ws), '');
+
+    // T2 & T3: Same module scope reuses SAME thread across differing taskIds; different module opens scoped mini-chat
+    const d1 = decideChatLifecycle({
+      provider: 'gemini',
+      mode: 'analysis',
+      workspaceRoot: ws,
+      taskId: 't-101',
+      files: ['src/core/orchestrator.js']
+    });
+    assert.strictEqual(d1.action, 'NEW');
+    assert.strictEqual(d1.scopeKey, 'src/core');
+    assert.ok(d1.threadKey.endsWith(':s:src/core'));
+
+    recordThreadTurn(d1.threadId, 't-101', 'https://gemini.google.com/app/scope_core_1', {
+      provider: 'gemini',
+      workspace: ws,
+      role: 'author',
+      mode: 'analysis',
+      scopeKey: d1.scopeKey,
+      tokensEst: 2000
+    });
+
+    const d2 = decideChatLifecycle({
+      provider: 'gemini',
+      mode: 'analysis',
+      workspaceRoot: ws,
+      taskId: 't-102',
+      files: ['src/core/effort-router.js']
+    });
+    assert.strictEqual(d2.action, 'SAME');
+    assert.strictEqual(d2.threadId, d1.threadId);
+    assert.strictEqual(d2.chatUrl, 'https://gemini.google.com/app/scope_core_1');
+
+    // 0-file workspace follow-up falls back to MRU active workspace chat
+    const d2Mru = decideChatLifecycle({
+      provider: 'gemini',
+      mode: 'analysis',
+      workspaceRoot: ws,
+      taskId: 't-103'
+    });
+    assert.strictEqual(d2Mru.action, 'SAME');
+    assert.strictEqual(d2Mru.threadId, d1.threadId);
+
+    // Distinct module opens a clean scoped mini-chat
+    const d3 = decideChatLifecycle({
+      provider: 'gemini',
+      mode: 'analysis',
+      workspaceRoot: ws,
+      taskId: 't-104',
+      files: ['extension/gemini-content.js']
+    });
+    assert.strictEqual(d3.action, 'NEW');
+    assert.strictEqual(d3.scopeKey, 'extension');
+    assert.notStrictEqual(d3.threadKey, d1.threadKey);
+    recordThreadTurn(d3.threadId, 't-104', 'https://gemini.google.com/app/scope_ext_1', {
+      provider: 'gemini',
+      workspace: ws,
+      role: 'author',
+      mode: 'analysis',
+      scopeKey: d3.scopeKey,
+      tokensEst: 1500
+    });
+
+    // T4: tokens_est accumulates instead of overwriting on subsequent turns
+    const rowAfterTurn2 = recordThreadTurn(d1.threadId, 't-105', 'https://gemini.google.com/app/scope_core_1', {
+      provider: 'gemini',
+      workspace: ws,
+      role: 'author',
+      mode: 'analysis',
+      scopeKey: d1.scopeKey,
+      tokensEst: 3500
+    });
+    assert.strictEqual(rowAfterTurn2.tokens_est, 5500, 'tokens_est must accumulate across turns (2000 + 3500)');
+    assert.strictEqual(rowAfterTurn2.turn_count, 2);
+
+    // T5: Generational rotation (:g1) after turn_limit_exceeded keeps retired row intact and reuses threadKey
+    const rotated = decideChatLifecycle({
+      provider: 'gemini',
+      mode: 'analysis',
+      workspaceRoot: ws,
+      files: ['src/core/orchestrator.js'],
+      maxTurns: 2
+    });
+    assert.strictEqual(rotated.action, 'NEW');
+    assert.strictEqual(rotated.reason, 'turn_limit_exceeded');
+    assert.strictEqual(rotated.threadKey, d1.threadKey);
+    assert.strictEqual(rotated.seedFrom, rowAfterTurn2.id);
+
+    const gen1Row = recordThreadTurn(rotated.threadId, 't-106', 'https://gemini.google.com/app/scope_core_g1', {
+      provider: 'gemini',
+      workspace: ws,
+      role: 'author',
+      mode: 'analysis',
+      scopeKey: rotated.scopeKey,
+      threadKey: rotated.threadKey,
+      tokensEst: 900
+    });
+    assert.strictEqual(gen1Row.generation, 1);
+    assert.strictEqual(gen1Row.id, `${d1.threadKey}:g1`);
+    assert.strictEqual(gen1Row.status, 'ACTIVE');
+
+    const dGen1Followup = decideChatLifecycle({
+      provider: 'gemini',
+      mode: 'analysis',
+      workspaceRoot: ws,
+      files: ['src/core/orchestrator.js']
+    });
+    assert.strictEqual(dGen1Followup.action, 'SAME');
+    assert.strictEqual(dGen1Followup.chatUrl, 'https://gemini.google.com/app/scope_core_g1');
+
+    // T6 & T7: 4-scope LRU cap + sprawl_breaker in a clean isolated workspace
+    const lruWs = path.resolve('C:/Projects/bk_lru_test');
+    const scopes = ['src/a', 'src/b', 'src/c', 'src/d', 'src/e'];
+    for (let i = 0; i < scopes.length; i++) {
+      const k = deriveWorkspaceThreadId('claude', lruWs, 'author', scopes[i]);
+      recordThreadTurn(k, `lru-${i}`, `https://claude.ai/chat/lru-${i}`, {
+        provider: 'claude',
+        workspace: lruWs,
+        role: 'author',
+        mode: 'edit',
+        scopeKey: scopes[i],
+        tokensEst: 500,
+        maxActiveScopes: 4
+      });
+      // Stagger updated_at deterministically so src/a is unequivocally oldest
+      db.prepare('UPDATE chat_threads SET updated_at = ? WHERE thread_key = ?').run(1000 + i, k);
+    }
+    const activeLruRows = db.prepare(`
+      SELECT scope_key, status FROM chat_threads
+      WHERE provider = 'claude' AND workspace = ? AND status = 'ACTIVE'
+    `).all(lruWs.replace(/\\/g, '/').toLowerCase());
+    assert.strictEqual(activeLruRows.length, 4, '4-scope LRU cap must keep at most 4 ACTIVE module scopes');
+    const retiredA = db.prepare(`SELECT status, retired_reason FROM chat_threads WHERE thread_key = ?`).get(
+      deriveWorkspaceThreadId('claude', lruWs, 'author', 'src/a')
+    );
+    assert.strictEqual(retiredA.status, 'RETIRED');
+    assert.strictEqual(retiredA.retired_reason, 'scope_lru');
+
+    // T7: sprawl_breaker prevents opening a 4th chat within 30 minutes when healthy MRU workspace thread exists
+    const sprawlWs = path.resolve('C:/Projects/bk_sprawl_test');
+    const nowSec = Math.floor(Date.now() / 1000);
+    for (const s of ['mod/one', 'mod/two', 'mod/three']) {
+      const tk = deriveWorkspaceThreadId('claude', sprawlWs, 'author', s);
+      recordThreadTurn(tk, `sp-${s}`, `https://claude.ai/chat/${s.replace('/', '_')}`, {
+        provider: 'claude',
+        workspace: sprawlWs,
+        role: 'author',
+        mode: 'analysis',
+        scopeKey: s,
+        tokensEst: 400
+      });
+    }
+    const breakerHit = decideChatLifecycle({
+      provider: 'claude',
+      mode: 'analysis',
+      workspaceRoot: sprawlWs,
+      files: ['mod/four/file.js'],
+      nowSec
+    });
+    assert.strictEqual(breakerHit.action, 'SAME');
+    assert.strictEqual(breakerHit.reason, 'sprawl_breaker');
+
+    // T8: Verifier role independence still spawns separate verifier thread and bypasses sprawl_breaker
+    const verifierDecision = decideChatLifecycle({
+      provider: 'claude',
+      mode: 'review',
+      role: 'verifier',
+      workspaceRoot: sprawlWs,
+      nowSec
+    });
+    assert.strictEqual(verifierDecision.action, 'NEW');
+    assert.strictEqual(verifierDecision.reason, 'role_independence');
+    assert.ok(verifierDecision.threadKey.includes('_verifier'));
+
+    // T9: runTask without --session= must NOT set forceNewChat=true, and 5 calls on same module reuse 1 chat end-to-end
+    const mockPayloads = [];
+    for (let i = 0; i < 2; i++) {
+      await runTask({
+        question: `Trace module step ${i + 1} cleanly`,
+        provider: 'gemini',
+        repoRoot: ws,
+        files: ['src/core/orchestrator.js'],
+        noBridge: true,
+        noAutoStart: true,
+        dynamicPrompting: false,
+        ensureDaemonFn: async () => ({ running: true }),
+        askFn: async (payload) => {
+          mockPayloads.push(payload);
+          return { success: true, provider: 'gemini', consultationId: `c_rt_${i}`, responseText: `Trace step ${i + 1} complete.` };
+        }
+      });
+    }
+    assert.strictEqual(mockPayloads[0].forceNewChat, false, 'runTask omitting sessionKey must not force NEW chat unconditionally');
+    assert.strictEqual(mockPayloads[1].forceNewChat, false);
+
+    // T10: RemoteMCPServer /api/ask reuses 1 scoped chat across 5 calls, rotates & seeds on cap (excluding refusals), and sets retries=0 for smoke/fanout
+    const reusePort = 4159;
+    const srv2 = new RemoteMCPServer({ port: reusePort });
+    await srv2.start();
+    const ctrl2 = new AbortController();
+    const jobs2 = [];
+    const e2eWs = path.resolve('C:/Projects/bk_e2e_reuse');
+    const worker2 = (async () => {
+      while (!ctrl2.signal.aborted) {
+        try {
+          const p = await fetch(`http://127.0.0.1:${reusePort}/api/pending`, { signal: ctrl2.signal });
+          const d = await p.json();
+          if (d.pending && d.consultation) {
+            const job = d.consultation;
+            jobs2.push(job);
+            await fetch(`http://127.0.0.1:${reusePort}/api/claim`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ consultationId: job.id, agentName: 'policy_worker_7' })
+            });
+            const isRefusalTest = String(job.question || '').includes('TRIGGER_REFUSAL_SEED_GUARD');
+            await fetch(`http://127.0.0.1:${reusePort}/api/respond`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                consultationId: job.id,
+                responseText: isRefusalTest
+                  ? 'I cannot inspect those files because none were attached.'
+                  : `Verified finding #${jobs2.length} in orchestrator.`,
+                metadata: {
+                  provider: job.provider,
+                  threadId: job.threadId,
+                  threadKey: job.threadKey,
+                  observedEffort: 'low',
+                  effortAppliedInUi: true,
+                  chatUrl: job.chatUrl || `https://gemini.google.com/app/e2e_${job.id}`
+                }
+              })
+            });
+          }
+        } catch {}
+        await new Promise(r => setTimeout(r, 20));
+      }
+    })();
+
+    try {
+      const urlsSeen = [];
+      for (let i = 0; i < 5; i++) {
+        const r = await fetch(`http://127.0.0.1:${reusePort}/api/ask`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            question: `Inspect orchestrator detail #${i + 1}`,
+            provider: 'gemini',
+            mode: 'analysis',
+            repoRoot: e2eWs,
+            files: ['src/core/orchestrator.js'],
+            noBridge: true
+          })
+        });
+        const j = await r.json();
+        urlsSeen.push(j.chatUrl);
+        assert.strictEqual(j.observedEffort, 'low');
+        assert.strictEqual(j.effortAppliedInUi, true);
+        assert.strictEqual(j.reasoningEffort, 'low', 'Single-file Gemini analysis must default to low effort, not medium');
+      }
+      assert.strictEqual(new Set(urlsSeen).size, 1, '5 consecutive scoped calls without sessionKey must reuse exactly 1 chat');
+      assert.strictEqual(jobs2[0].forceNewChat, true);
+      for (let i = 1; i < 5; i++) {
+        assert.strictEqual(jobs2[i].forceNewChat, false);
+        assert.strictEqual(jobs2[i].continueChat, true);
+      }
+
+      // Healthy rotation (maxThreadTurns: 5 reached!) seeds prior non-refusal summary into next generation
+      const rRot = await fetch(`http://127.0.0.1:${reusePort}/api/ask`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          question: 'Turn 6 after cap triggers rotation and seed',
+          provider: 'gemini',
+          mode: 'analysis',
+          repoRoot: e2eWs,
+          files: ['src/core/orchestrator.js'],
+          maxThreadTurns: 5
+        })
+      });
+      const jRot = await rRot.json();
+      assert.strictEqual(jRot.lifecycleReason, 'turn_limit_exceeded');
+      assert.ok(jobs2[5].question.includes('# Prior Generation Context'), 'Healthy generational rotation must inject compact handoff anchor');
+      assert.ok(jobs2[5].question.includes('Verified finding #5'));
+
+      // Refusal turn must NOT be seeded into the next generation
+      await fetch(`http://127.0.0.1:${reusePort}/api/ask`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          question: 'TRIGGER_REFUSAL_SEED_GUARD inspect docs/guide.md',
+          provider: 'gemini',
+          mode: 'analysis',
+          repoRoot: e2eWs,
+          files: ['docs/guide.md'],
+          noBridge: true
+        })
+      });
+      await fetch(`http://127.0.0.1:${reusePort}/api/ask`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          question: 'Rotate after refusal without injecting poisoned refusal seed',
+          provider: 'gemini',
+          mode: 'analysis',
+          repoRoot: e2eWs,
+          files: ['docs/guide.md'],
+          maxThreadTurns: 1
+        })
+      });
+      assert.ok(!jobs2[7].question.includes('# Prior Generation Context'), 'Turn-1 refusal response must NOT be seeded as Prior Generation Context');
+
+      // Smoke probe + fanout branch get retries: 0 in snapshot, and background.js honors in-place retry & retries===0
+      await fetch(`http://127.0.0.1:${reusePort}/api/ask`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ question: 'Reply with GEMINI_OK and nothing else.', provider: 'gemini', noBridge: true })
+      });
+      assert.strictEqual(jobs2[8].retries, 0, 'Smoke checks must set retries: 0');
+
+      const bgCode = fs.readFileSync(path.resolve('extension/background.js'), 'utf-8');
+      assert.ok(bgCode.includes('const allowedRetries = noRetry ? 0 : 1;'), 'background.js must cap transient retries to 1 and 0 for noRetry');
+      assert.ok(bgCode.includes('retryInPlace: canRetryInPlace && !isContinue'), 'background.js must prefer in-place retry when chatUrl survived');
+    } finally {
+      ctrl2.abort();
+      await worker2;
+      await srv2.stop();
+    }
   });
 });
