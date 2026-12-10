@@ -169,7 +169,6 @@ async function sendTrustedInputViaDebugger(tabId, opts = {}) {
       }
     }
     await cmd('Emulation.setFocusEmulationEnabled', { enabled: true }).catch(() => {});
-    await cmd('Page.bringToFront', {}).catch(() => {});
     await new Promise(r => setTimeout(r, 80));
 
     const x = Number(opts.x);
@@ -1120,13 +1119,20 @@ async function getOrOpenProviderTab(provider = 'claude', forceNew = true, target
       return tab;
     }
 
-    remoteBgTrace(`[${norm}] Creating dedicated unfocused AI Brain worker window: ${url}`);
+    remoteBgTrace(`[${norm}] Creating dedicated background AI Brain worker window: ${url}`);
     const createdWin = await withTimeout(
       chrome.windows.create({ url, type: 'normal', focused: false }),
       8000,
       'windows.create(worker)'
     );
     workerWindowId = (createdWin && createdWin.id != null) ? createdWin.id : null;
+    if (workerWindowId != null && chrome.windows && typeof chrome.windows.update === 'function') {
+      await withTimeout(
+        chrome.windows.update(workerWindowId, { state: 'minimized' }),
+        2500,
+        'windows.update(minimize)'
+      ).catch(() => {});
+    }
     let newTab = (createdWin && Array.isArray(createdWin.tabs) && createdWin.tabs[0]) ? createdWin.tabs[0] : null;
     if (!newTab && workerWindowId != null) {
       const winTabs = await withTimeout(chrome.tabs.query({ windowId: workerWindowId }), 3000, 'tabs.query(workerWin)').catch(() => []);
@@ -1347,29 +1353,25 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   } else if (msg.type === 'ACTIVATE_WORKER_TAB') {
     const tabId = sender?.tab?.id;
     const isOwned = tabId != null && (workerTabIds.gemini === tabId || workerTabIds.claude === tabId);
-    if (!isOwned || !chrome.tabs || typeof chrome.tabs.update !== 'function') {
-      sendResponse({ ok: false, reason: 'not_worker_tab' });
+    const winId = sender?.tab?.windowId;
+    const inWorkerWin = workerWindowId != null && winId === workerWindowId;
+    if (!isOwned || !inWorkerWin || !chrome.tabs || typeof chrome.tabs.update !== 'function') {
+      sendResponse({ ok: false, reason: !isOwned ? 'not_worker_tab' : 'not_in_worker_window' });
       return false;
     }
-    const winId = sender?.tab?.windowId;
     (async () => {
-      await chrome.tabs.update(tabId, { active: true });
+      // Switch active tab only inside the isolated background worker window; NEVER raise, un-minimize, or focus any OS window.
+      if (sender?.tab?.active !== true) {
+        await chrome.tabs.update(tabId, { active: true });
+      }
       let winState = 'unknown';
-      let winFocused = false;
-      if (winId != null && chrome.windows?.get && chrome.windows?.update) {
+      if (chrome.windows?.get) {
         try {
           const win = await chrome.windows.get(winId);
           winState = win?.state || 'normal';
-          if (win && win.state === 'minimized') {
-            await chrome.windows.update(winId, { state: 'normal' });
-            await new Promise(r => setTimeout(r, 120));
-          }
-          const updatedWin = await chrome.windows.update(winId, { focused: true, drawAttention: true });
-          winState = updatedWin?.state || winState;
-          winFocused = Boolean(updatedWin?.focused);
         } catch {}
       }
-      sendResponse({ ok: true, tabId, winState, winFocused });
+      sendResponse({ ok: true, tabId, winId, winState, winFocused: false, backgroundOnly: true });
     })().catch((err) => sendResponse({ ok: false, error: err && err.message }));
     return true;
   } else if (msg.type === 'REPORT_PROVIDER_QUOTA' && msg.provider && msg.quota) {

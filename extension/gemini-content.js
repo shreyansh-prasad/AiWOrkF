@@ -142,11 +142,15 @@ function extractGeminiAnswerText(responseEl) {
 
   let text = '';
   if (topNodes.length > 0) {
-    text = topNodes.map(n => n.innerText || '').join('\n\n').trim();
-    if (!text) {
-      // Occluded/backgrounded Chrome tabs can pause CSS reveal so innerText is "" while streamed markdown textContent is complete.
-      text = topNodes.map(n => extractNodeTextFallback(n)).filter(Boolean).join('\n\n').trim();
-    }
+    text = topNodes.map(n => {
+      const inner = String(n.innerText || '').trim();
+      const fb = extractNodeTextFallback(n);
+      const isHidden = typeof document !== 'undefined' && document.visibilityState === 'hidden';
+      if (!inner || (fb && fb.length > inner.length + 12 && (isHidden || fb.length >= inner.length * 2))) {
+        return fb || inner;
+      }
+      return inner;
+    }).filter(Boolean).join('\n\n').trim();
   } else {
     let hasThinkingOnly = false;
     let thoughtNodes = [];

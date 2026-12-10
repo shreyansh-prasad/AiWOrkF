@@ -248,6 +248,7 @@ test('Slice 3: Multi-Provider Extension Manifest & Background Dispatcher', async
   await t.test('Worker isolation creates unfocused AI Brain window and never hijacks user personal tabs', async () => {
     const bgCode = fs.readFileSync(path.resolve('extension/background.js'), 'utf8');
     const createdWindows = [];
+    const updatedWindows = [];
     const createdTabs = [];
     const sentExecutions = [];
     const personalClaudeTab = { id: 10, windowId: 1, url: 'https://claude.ai/chat/my-personal-work', active: true, discarded: false };
@@ -265,6 +266,7 @@ test('Slice 3: Multi-Provider Extension Manifest & Background Dispatcher', async
       windows: {
         onRemoved: { addListener() {} },
         async get(id) { return id === 900 ? { id: 900 } : null; },
+        async update(id, props) { updatedWindows.push({ id, props }); return { id, ...props }; },
         async create(opts) {
           createdWindows.push(opts);
           const tab = { id: 501, windowId: 900, url: opts.url, active: true, discarded: false };
@@ -321,6 +323,8 @@ test('Slice 3: Multi-Provider Extension Manifest & Background Dispatcher', async
 
     assert.strictEqual(createdWindows.length, 1, 'Should open exactly 1 dedicated AI Brain worker window');
     assert.strictEqual(createdWindows[0].focused, false, 'Worker window must open unfocused so user is not interrupted');
+    assert.ok(updatedWindows.some(w => w.id === 900 && w.props.state === 'minimized'), 'New worker window must immediately minimize to stay out of user view');
+    assert.strictEqual(updatedWindows.some(w => w.props.focused === true || w.props.drawAttention === true), false, 'Must NEVER focus or flash worker window automatically');
     assert.strictEqual(createdTabs.length, 1, 'Second provider joins existing worker window in a background tab');
     assert.strictEqual(createdTabs[0].active, false, 'Background worker tab must not steal tab focus');
     assert.deepStrictEqual(sentExecutions, [501, 502, 501], 'Must route ONLY to dedicated worker tabs 501/502, never user tabs 10/20');
@@ -378,6 +382,8 @@ test('Slice 3: Multi-Provider Extension Manifest & Background Dispatcher', async
     let nextTabId = 601;
     const removedTabs = [];
     const updatedTabs = [];
+    const winUpdates = [];
+    const cdpCommands = [];
     const scriptInjections = [];
     let onMessageHandler = null;
     const updatedListeners = [];
@@ -399,7 +405,8 @@ test('Slice 3: Multi-Provider Extension Manifest & Background Dispatcher', async
       },
       windows: {
         onRemoved: { addListener() {} },
-        async get(id) { return { id }; },
+        async get(id) { return { id, state: 'minimized' }; },
+        async update(id, props) { winUpdates.push({ id, props }); return { id, ...props }; },
         async create(opts) {
           const tab = { id: nextTabId++, windowId: 910, url: opts.url, discarded: false };
           setTimeout(() => updatedListeners.forEach((fn) => fn(tab.id, { status: 'complete' })), 5);
@@ -439,6 +446,14 @@ test('Slice 3: Multi-Provider Extension Manifest & Background Dispatcher', async
           scriptInjections.push(injection);
           return [{ result: { ok: true } }];
         }
+      },
+      debugger: {
+        async attach() {},
+        async detach() {},
+        async sendCommand(_target, method, params) {
+          cdpCommands.push({ method, params });
+          return {};
+        }
       }
     };
 
@@ -468,11 +483,26 @@ test('Slice 3: Multi-Provider Extension Manifest & Background Dispatcher', async
     assert.strictEqual(nonWorkerResp.ok, false, 'Must refuse activating non-worker tabs');
     assert.strictEqual(updatedTabs.some((u) => u.id === 999), false);
 
+    const nonWinResp = await new Promise((resolve) => {
+      onMessageHandler({ type: 'ACTIVATE_WORKER_TAB' }, { tab: { id: 602, windowId: 1 } }, resolve);
+    });
+    assert.strictEqual(nonWinResp.ok, false, 'Must refuse switching tabs outside dedicated workerWindowId');
+
+    winUpdates.length = 0;
     const workerResp = await new Promise((resolve) => {
       onMessageHandler({ type: 'ACTIVATE_WORKER_TAB' }, { tab: { id: 602, windowId: 910 } }, resolve);
     });
-    assert.strictEqual(workerResp.ok, true, 'Must activate owned worker tab 602 in worker window');
+    assert.strictEqual(workerResp.ok, true, 'Must switch active tab inside dedicated worker window 910');
+    assert.strictEqual(workerResp.winFocused, false, 'ACTIVATE_WORKER_TAB must never focus OS window');
+    assert.strictEqual(workerResp.backgroundOnly, true);
+    assert.strictEqual(winUpdates.length, 0, 'ACTIVATE_WORKER_TAB must never call chrome.windows.update');
     assert.ok(updatedTabs.some((u) => u.id === 602 && u.props.active === true));
+
+    // Verify CDP trusted click runs with focus emulation in background WITHOUT Page.bringToFront
+    const cdpRes = await context.sendTrustedInputViaDebugger(602, { x: 100, y: 200, clickOnly: true });
+    assert.strictEqual(cdpRes.ok, true);
+    assert.ok(cdpCommands.some(c => c.method === 'Emulation.setFocusEmulationEnabled' && c.params.enabled === true));
+    assert.strictEqual(cdpCommands.some(c => c.method === 'Page.bringToFront'), false, 'CDP fallback must NEVER call Page.bringToFront');
 
     // 4. Verify EXECUTE_MAIN_WORLD_ATTACH click_send filters hidden buttons & scrolls into view
     onMessageHandler({ type: 'EXECUTE_MAIN_WORLD_ATTACH', mode: 'click_send' }, { tab: { id: 602 } }, () => {});

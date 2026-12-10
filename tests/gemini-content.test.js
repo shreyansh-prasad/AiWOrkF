@@ -218,4 +218,25 @@ test('Slice 4: Gemini Content Script Logic (Neon Matcher, Hybrid Payload, Text E
     };
     assert.strictEqual(context.extractGeminiAnswerText(headerOnlyEl), '');
   });
+
+  await t.test('13. Occluded/minimized CSS reveal truncation falls back to full sanitized textContent', () => {
+    context.document.visibilityState = 'hidden';
+    const partialMd = {
+      innerText: 'Calling',
+      textContent: 'Calling window.focus() in a background tab steals focus from the user.',
+      closest: () => null,
+      cloneNode: () => ({
+        querySelectorAll: () => [],
+        textContent: 'Calling window.focus() in a background tab steals focus from the user.'
+      })
+    };
+    const respEl = {
+      querySelectorAll: (sel) => (String(sel).includes('markdown') ? [partialMd] : [])
+    };
+    assert.strictEqual(
+      context.extractGeminiAnswerText(respEl),
+      'Calling window.focus() in a background tab steals focus from the user.'
+    );
+    delete context.document.visibilityState;
+  });
 });
