@@ -1178,6 +1178,19 @@ Reply with exactly one block, wrapped in a four-backtick xml fence:
           editorCleared = await waitForCondition(checkEditorCleared, 1000, 80);
         }
         if (!editorCleared) {
+          const sendBtnEl = document.querySelector('button[aria-label="Send Message"], button[aria-label="Send message"], button[data-testid*="send" i]:not([data-testid*="stop" i]), button[aria-label*="Send" i]:not([aria-label*="Stop" i])');
+          const br = sendBtnEl?.getBoundingClientRect?.() || { left: 0, top: 0, width: 0, height: 0 };
+          const er = editor?.getBoundingClientRect?.() || { left: 0, top: 0, width: 0, height: 0 };
+          await sendRuntimeMsg({
+            type: 'EXECUTE_CDP_SEND',
+            x: br.width > 0 ? br.left + br.width / 2 : 0,
+            y: br.height > 0 ? br.top + br.height / 2 : 0,
+            editorX: er.width > 0 ? er.left + er.width / 2 : 0,
+            editorY: er.height > 0 ? er.top + er.height / 2 : 0
+          });
+          editorCleared = await waitForCondition(checkEditorCleared, 1200, 80);
+        }
+        if (!editorCleared) {
           const curEd = document.querySelector('div.ProseMirror[contenteditable="true"], fieldset div[contenteditable="true"], textarea') || editor;
           remoteTraceClaude(`Claude send fail diag: edLen=${(curEd?.innerText || curEd?.value || '').length} hasFocus=${document.hasFocus?.()} vis=${document.visibilityState} mainClick1=${JSON.stringify(mainClick)} mainPaste=${JSON.stringify(mainPaste)} mainClick2=${JSON.stringify(mainClick2)}`);
           activeExecutionState.status = 'idle';

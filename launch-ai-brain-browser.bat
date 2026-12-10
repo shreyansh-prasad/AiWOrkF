@@ -19,6 +19,8 @@ start "" "%CHROME_EXE%" ^
   --user-data-dir="%PROFILE_DIR%" ^
   --no-first-run ^
   --no-default-browser-check ^
+  --disable-backgrounding-occluded-windows ^
+  --disable-features=CalculateNativeWinOcclusion ^
   --load-extension="%EXT_LIST%" ^
   "https://claude.ai/new" "https://gemini.google.com/app"
 

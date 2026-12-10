@@ -152,6 +152,108 @@ async function safeFetchJson(url, options = {}) {
   }
 }
 
+async function sendTrustedInputViaDebugger(tabId, opts = {}) {
+  if (!chrome.debugger || typeof chrome.debugger.attach !== 'function') {
+    return { ok: false, error: 'debugger_api_unavailable' };
+  }
+  const target = { tabId };
+  const cmd = (method, params = {}) => chrome.debugger.sendCommand(target, method, params);
+  let attachedByUs = false;
+  try {
+    try {
+      await chrome.debugger.attach(target, '1.3');
+      attachedByUs = true;
+    } catch (attachErr) {
+      if (!/already attached/i.test(String(attachErr?.message || ''))) {
+        return { ok: false, error: `debugger_attach_failed: ${attachErr?.message || attachErr}` };
+      }
+    }
+    await cmd('Emulation.setFocusEmulationEnabled', { enabled: true }).catch(() => {});
+    await cmd('Page.bringToFront', {}).catch(() => {});
+    await new Promise(r => setTimeout(r, 80));
+
+    const x = Number(opts.x);
+    const y = Number(opts.y);
+    if (Number.isFinite(x) && Number.isFinite(y) && x > 0 && y > 0) {
+      await cmd('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, button: 'none', clickCount: 0 });
+      await cmd('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', buttons: 1, clickCount: 1 });
+      await cmd('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', buttons: 0, clickCount: 1 });
+      await new Promise(r => setTimeout(r, 420));
+    }
+
+    const checkCleared = async () => {
+      if (!chrome.scripting?.executeScript) return false;
+      try {
+        const res = await chrome.scripting.executeScript({
+          target,
+          world: 'MAIN',
+          func: () => {
+            const stopVisible = Array.from(document.querySelectorAll('button[aria-label*="Stop" i], button[data-testid*="stop" i], button[data-test-id*="stop" i], [data-is-streaming="true"]'))
+              .some(el => {
+                const st = window.getComputedStyle(el);
+                const r = el.getBoundingClientRect();
+                return st.display !== 'none' && st.visibility !== 'hidden' && r.width > 0 && r.height > 0;
+              });
+            if (stopVisible) return true;
+            const ed = document.querySelector('div.ProseMirror[contenteditable="true"], rich-textarea .ql-editor, .ql-editor[contenteditable="true"], [contenteditable="true"][role="textbox"], div[contenteditable="true"]');
+            const txt = (ed?.innerText || ed?.value || '').replace(/[\u200B-\u200D\uFEFF]/g, '').trim();
+            return txt.length === 0;
+          }
+        });
+        return Boolean(res?.[0]?.result);
+      } catch {
+        return false;
+      }
+    };
+
+    if (await checkCleared()) {
+      return { ok: true, method: 'cdp_mouse_click' };
+    }
+
+    const ex = Number(opts.editorX);
+    const ey = Number(opts.editorY);
+    if (Number.isFinite(ex) && Number.isFinite(ey) && ex > 0 && ey > 0) {
+      await cmd('Input.dispatchMouseEvent', { type: 'mouseMoved', x: ex, y: ey, button: 'none', clickCount: 0 });
+      await cmd('Input.dispatchMouseEvent', { type: 'mousePressed', x: ex, y: ey, button: 'left', buttons: 1, clickCount: 1 });
+      await cmd('Input.dispatchMouseEvent', { type: 'mouseReleased', x: ex, y: ey, button: 'left', buttons: 0, clickCount: 1 });
+      await new Promise(r => setTimeout(r, 80));
+    }
+    await cmd('Input.dispatchKeyEvent', {
+      type: 'rawKeyDown',
+      key: 'Enter',
+      code: 'Enter',
+      windowsVirtualKeyCode: 13,
+      nativeVirtualKeyCode: 13
+    });
+    await cmd('Input.dispatchKeyEvent', {
+      type: 'char',
+      text: '\r',
+      unmodifiedText: '\r',
+      key: 'Enter',
+      code: 'Enter',
+      windowsVirtualKeyCode: 13,
+      nativeVirtualKeyCode: 13
+    });
+    await cmd('Input.dispatchKeyEvent', {
+      type: 'keyUp',
+      key: 'Enter',
+      code: 'Enter',
+      windowsVirtualKeyCode: 13,
+      nativeVirtualKeyCode: 13
+    });
+    await new Promise(r => setTimeout(r, 420));
+    const clearedAfterKey = await checkCleared();
+    return { ok: clearedAfterKey, method: clearedAfterKey ? 'cdp_enter_key' : 'cdp_unsubmitted' };
+  } catch (err) {
+    return { ok: false, error: err?.message || String(err) };
+  } finally {
+    try { await cmd('Emulation.setFocusEmulationEnabled', { enabled: false }); } catch {}
+    if (attachedByUs) {
+      try { await chrome.debugger.detach(target); } catch {}
+    }
+  }
+}
+
 // Update model badge text on extension icon
 function updateModelBadge(pref) {
   const badgeMap = {
@@ -1257,6 +1359,16 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     })
       .then(() => sendResponse({ ok: true }))
       .catch(() => sendResponse({ ok: false }));
+    return true;
+  } else if (msg.type === 'EXECUTE_CDP_SEND' && sender?.tab?.id) {
+    sendTrustedInputViaDebugger(sender.tab.id, {
+      x: msg.x,
+      y: msg.y,
+      editorX: msg.editorX,
+      editorY: msg.editorY
+    })
+      .then((res) => sendResponse(res))
+      .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
     return true;
   } else if (msg.type === 'EXECUTE_MAIN_WORLD_ATTACH' && sender?.tab?.id) {
     // Runs in page MAIN world so Angular/Quill trusts synthetic ClipboardEvent / file upload

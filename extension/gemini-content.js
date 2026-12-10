@@ -858,7 +858,9 @@ function classifyGeminiErrorText(text, opts = {}) {
   return { isError: false, errorClass: null, retryable: false, reason: null };
 }
 
-async function waitForGeminiResponse(initialCount, timeoutMs = 240000, expectedSentinel = '', effort = 'medium') {
+async function waitForGeminiResponse(initialCount, timeoutMs = 240000, expectedSentinel = '', effort = 'medium', baseline = {}) {
+  const baselineLastEl = baseline?.baselineLastEl || null;
+  const baselineLastText = String(baseline?.baselineLastText || '');
   const startTime = Date.now();
   let lastTextChangeAt = Date.now();
   let lastText = '';
@@ -901,15 +903,24 @@ async function waitForGeminiResponse(initialCount, timeoutMs = 240000, expectedS
 
       let latestHasToolbar = false;
       const responses = getGeminiResponses();
-      if (responses.length > initialCount) {
-        const latest = responses[responses.length - 1];
+      const tailCandidate = responses.length > 0 ? responses[responses.length - 1] : null;
+      const tailTextNow = tailCandidate ? extractGeminiAnswerText(tailCandidate) : '';
+      const hasUpdatedTail = Boolean(
+        responses.length > initialCount ||
+        (initialCount > 0 && tailCandidate && (
+          tailCandidate !== baselineLastEl ||
+          (tailTextNow.length > 0 && tailTextNow !== baselineLastText)
+        ))
+      );
+      if (hasUpdatedTail && tailCandidate) {
+        const latest = tailCandidate;
         if (observedTarget !== latest) {
           observedTarget = latest;
           observer.disconnect();
           try { observer.observe(latest, { childList: true, subtree: true, characterData: true }); } catch {}
         }
 
-        const currentText = extractGeminiAnswerText(latest);
+        const currentText = tailTextNow;
         if (currentText.length > 0) hasStarted = true;
         if (currentText !== lastText) {
           lastText = currentText;
@@ -975,14 +986,16 @@ async function waitForGeminiResponse(initialCount, timeoutMs = 240000, expectedS
       if (diagStep < diagCheckpoints.length && elapsedMs >= diagCheckpoints[diagStep]) {
         const tagMs = Math.round(elapsedMs / 1000);
         diagStep++;
-        const latestEl = responses.length > initialCount ? responses[responses.length - 1] : null;
+        const latestEl = hasUpdatedTail ? tailCandidate : null;
         const rawPreview = latestEl ? String(latestEl.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 220) : '';
-        const mdCount = latestEl ? latestEl.querySelectorAll(GEMINI_SELECTORS.responseMarkdown.join(', ')).length : 0;
+        const mdNodes = latestEl ? Array.from(latestEl.querySelectorAll(GEMINI_SELECTORS.responseMarkdown.join(', '))) : [];
+        const mdCount = mdNodes.length;
+        const mdTxts = mdNodes.slice(0, 4).map(n => `${(n.innerText || '').trim().length}/${(n.textContent || '').trim().length}`).join(',');
         const thoughtCount = latestEl ? latestEl.querySelectorAll(GEMINI_SELECTORS.thinkingContainers).length : 0;
         const ansBtn = findAnswerNowBtn();
         const bodyTail = (document.body && document.body.innerText ? document.body.innerText : '').replace(/\s+/g, ' ').slice(-180);
-        const respLens = responses.slice(initialCount).map(r => extractGeminiAnswerText(r).length).join(',');
-        remoteTrace(`Wait diag@${tagMs}s: vis=${document.visibilityState} resp=${responses.length}/${initialCount} respLens=[${respLens}] hasStarted=${hasStarted} stop=${Boolean(stopBtn)} send=${Boolean(sendBtn)} md=${mdCount} thought=${thoughtCount} ansNow=${Boolean(ansBtn)} lastLen=${lastText.length} raw=${JSON.stringify(rawPreview)} tail=${JSON.stringify(bodyTail)}`);
+        const respLens = responses.slice(hasUpdatedTail && responses.length <= initialCount ? Math.max(0, responses.length - 1) : initialCount).map(r => extractGeminiAnswerText(r).length).join(',');
+        remoteTrace(`Wait diag@${tagMs}s: vis=${document.visibilityState} resp=${responses.length}/${initialCount} upd=${hasUpdatedTail} respLens=[${respLens}] hasStarted=${hasStarted} stop=${Boolean(stopBtn)} send=${Boolean(sendBtn)} md=${mdCount}[${mdTxts}] thought=${thoughtCount} ansNow=${Boolean(ansBtn)} lastLen=${lastText.length} raw=${JSON.stringify(rawPreview)} tail=${JSON.stringify(bodyTail)}`);
       }
       const isDictateVisible = Boolean(queryFirstVisible(['button[aria-label*="Dictate" i]', 'button[aria-label*="Microphone" i]']));
       const isSendEnabled = Boolean(sendBtn && !sendBtn.disabled && sendBtn.getAttribute('aria-disabled') !== 'true');
@@ -1173,12 +1186,34 @@ async function clickGeminiSend(editor, initialCount = 0) {
         await sleep(350);
         if (isSubmitted()) submittedVia = 'main_enter';
       }
+      let cdpSendRes = null;
+      if (!submittedVia && typeof chrome !== 'undefined' && chrome.runtime && typeof chrome.runtime.sendMessage === 'function') {
+        // Fallback to CDP trusted input + focus emulation when background/occluded tabs block synthetic events
+        try { btn.scrollIntoView({ block: 'center', inline: 'center' }); } catch {}
+        const br = btn.getBoundingClientRect();
+        const er = editor.getBoundingClientRect ? editor.getBoundingClientRect() : { left: 0, top: 0, width: 0, height: 0 };
+        cdpSendRes = await new Promise((resolve) => {
+          try {
+            chrome.runtime.sendMessage({
+              type: 'EXECUTE_CDP_SEND',
+              x: br.width > 0 ? br.left + br.width / 2 : 0,
+              y: br.height > 0 ? br.top + br.height / 2 : 0,
+              editorX: er.width > 0 ? er.left + er.width / 2 : 0,
+              editorY: er.height > 0 ? er.top + er.height / 2 : 0
+            }, (r) => resolve(r || { lastErr: chrome.runtime?.lastError?.message }));
+          } catch (e) {
+            resolve({ error: e?.message });
+          }
+        });
+        await sleep(350);
+        if (isSubmitted() || (cdpSendRes && cdpSendRes.ok)) submittedVia = cdpSendRes?.method || 'cdp_trusted';
+      }
       if (submittedVia) {
         remoteTrace(`clickGeminiSend submitted via ${submittedVia} (initLen=${initialEditorLen} nowLen=${cleanEditorText().length} stop=${!!queryFirstVisible(GEMINI_SELECTORS.stopButton)} resp=${getGeminiResponses().length})`);
         return true;
       }
       if (clickAttempts === 1) {
-        remoteTrace(`clickGeminiSend attempt #1 failed: mainClick=${JSON.stringify(mainClickRes)} mainEnter=${JSON.stringify(mainEnterRes)} vis=${document.visibilityState} focus=${document.hasFocus()} href=${window.location.href}`);
+        remoteTrace(`clickGeminiSend attempt #1 failed: mainClick=${JSON.stringify(mainClickRes)} mainEnter=${JSON.stringify(mainEnterRes)} cdp=${JSON.stringify(cdpSendRes)} vis=${document.visibilityState} focus=${document.hasFocus()} href=${window.location.href}`);
       }
       if (clickAttempts >= 3) {
         break;
@@ -1327,22 +1362,25 @@ async function enableGeminiTemporaryChatIfNeeded(consultation) {
 
 async function startFreshGeminiChatIfNeeded(consultation) {
   const isContinue = !!(consultation.continueChat || (consultation.contextSnapshot && consultation.contextSnapshot.continueChat));
+  const tempResult = await enableGeminiTemporaryChatIfNeeded(consultation);
   const isHomeUrl = /gemini\.google\.com(?:\/u\/\d+)?\/app\/?(?:\?.*)?$/i.test(window.location.href);
   if (!isContinue && (!isHomeUrl || getGeminiResponses().length > 0)) {
     const newChatBtn = Array.from(document.querySelectorAll('a[href="/app"], button[aria-label*="New chat" i], button[data-test-id="new-chat-button"]')).find(isElementVisible);
     if (newChatBtn) {
       pointerClick(newChatBtn);
+      try { newChatBtn.click(); } catch {}
       const start = Date.now();
-      while (Date.now() - start < 3000) {
+      while (Date.now() - start < 3500) {
         if (getGeminiResponses().length === 0 && queryFirstVisible(GEMINI_SELECTORS.editor)) {
           break;
         }
         await sleep(100);
       }
-      await sleep(200);
+      await sleep(250);
     }
+    return isContinue ? tempResult : await enableGeminiTemporaryChatIfNeeded(consultation);
   }
-  return await enableGeminiTemporaryChatIfNeeded(consultation);
+  return tempResult;
 }
 
 function remoteTrace(msg) {
@@ -1466,7 +1504,10 @@ async function executeGeminiConsultation(consultation) {
       return { error: 'Could not find Gemini prompt editor (.ql-editor)' };
     }
 
-    const initialCount = getGeminiResponses().length;
+    const existingResponses = getGeminiResponses();
+    const initialCount = existingResponses.length;
+    const baselineLastEl = initialCount > 0 ? existingResponses[initialCount - 1] : null;
+    const baselineLastText = baselineLastEl ? extractGeminiAnswerText(baselineLastEl) : '';
     if (isContinue && consultation.retryAfterStall && typeof consultation.expectedPriorCount === 'number' && initialCount > consultation.expectedPriorCount) {
       const reloadedResponses = getGeminiResponses();
       const latestReloaded = reloadedResponses[reloadedResponses.length - 1];
@@ -1519,7 +1560,7 @@ async function executeGeminiConsultation(consultation) {
     }
     remoteTrace('Submitted! Waiting for response stream...');
     const expectedSentinel = consultation.endSentinel || (consultation.contextSnapshot && consultation.contextSnapshot.endSentinel) || '';
-    const result = await waitForGeminiResponse(initialCount, 240000, expectedSentinel, targetLevel);
+    const result = await waitForGeminiResponse(initialCount, 240000, expectedSentinel, targetLevel, { baselineLastEl, baselineLastText });
     remoteTrace(`Wait finished: success=${!!(result && result.success)} len=${(result && result.responseText && result.responseText.length) || 0} err=${result && result.error}`);
 
     if (result && result.success) {
