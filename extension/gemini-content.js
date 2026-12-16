@@ -1,5 +1,5 @@
 // AI Brain — Autonomous Gemini Web (Neon) Content Script
-// Injected into https://gemini.google.com/*
+// Injected into https: //gemini.google.com/*
 console.log('[AI Brain Bridge] Gemini Content Script active');
 
 // Keep MV3 Service Worker awake while Gemini tab is open
@@ -1906,6 +1906,44 @@ if (!globalThis.__agGeminiBooted) {
       return true;
     }
 
+    if (request.type === 'INJECT_DRAFT') {
+      (async () => {
+        const rawText = String(request.text || '');
+        if (!rawText) return { ok: false, error: 'empty_text', sent: false };
+        let editor = null;
+        for (let i = 0; i < 20; i++) {
+          editor = queryFirstVisible(GEMINI_SELECTORS.editor)
+            || document.querySelector(GEMINI_SELECTORS.editor.join(', '));
+          if (editor) break;
+          await sleep(150);
+        }
+        if (!editor) {
+          return { ok: false, error: 'gemini_editor_not_found', url: window.location.href, sent: false };
+        }
+        let ok = false;
+        if (editor.tagName === 'TEXTAREA' || editor.tagName === 'INPUT') {
+          editor.focus?.();
+          editor.value = rawText;
+          editor.dispatchEvent(new Event('input', { bubbles: true }));
+          editor.dispatchEvent(new Event('change', { bubbles: true }));
+          ok = isEditorContentComplete(rawText, editor.value);
+        } else {
+          ok = await setEditorInlineText(editor, rawText);
+        }
+        const actual = String(editor.innerText || editor.textContent || editor.value || '');
+        remoteTrace(`Draft injected without submit (ok=${ok}, len=${actual.length}, url=${window.location.href})`);
+        return {
+          ok,
+          injectedChars: actual.length,
+          url: window.location.href,
+          sent: false
+        };
+      })()
+        .then(res => sendResponse(res))
+        .catch(err => sendResponse({ ok: false, error: err?.message || String(err), sent: false }));
+      return true;
+    }
+
     if (request.type === 'COLLECT_QUOTA') {
       sendResponse({ ok: true, quota: reportGeminiQuota(true) });
       return true;
@@ -1942,13 +1980,40 @@ if (!globalThis.__agGeminiBooted) {
   });
 }
 
+function extractGeminiUserQueryText(node) {
+  if (!node) return '';
+  let raw = '';
+  if (typeof node.cloneNode === 'function') {
+    try {
+      const clone = node.cloneNode(true);
+      if (typeof clone.querySelectorAll === 'function') {
+        for (const hidden of Array.from(clone.querySelectorAll('.cdk-visually-hidden, [aria-hidden="true"], button, [role="button"]'))) {
+          hidden.remove();
+        }
+      }
+      raw = String(clone.innerText || clone.textContent || '');
+    } catch {
+      raw = String(node.innerText || node.textContent || '');
+    }
+  } else {
+    raw = String(node.innerText || node.textContent || '');
+  }
+  const lines = raw.replace(/[\uE000-\uF8FF]/g, '').split(/\r?\n/);
+  if (lines.length >= 2 && /^you\s+said\b/i.test(lines[0].trim())) {
+    lines.shift();
+  } else if (lines.length > 0) {
+    lines[0] = lines[0].replace(/^you\s+said\s+/i, '');
+  }
+  return lines.join('\n').trim();
+}
+
 function extractGeminiConversationTranscript() {
   const rawUsers = Array.from(document.querySelectorAll('user-query, [data-test-id="user-query"], .query-text, .user-query-container'));
   const userNodes = rawUsers.filter(n => !rawUsers.some(other => other !== n && other.contains && other.contains(n)));
   const assistantNodes = getGeminiResponses();
 
   const combined = [
-    ...userNodes.map(node => ({ role: 'user', node, text: (node.innerText || '').trim() })),
+    ...userNodes.map(node => ({ role: 'user', node, text: extractGeminiUserQueryText(node) })),
     ...assistantNodes.map(node => ({ role: 'assistant', node, text: extractGeminiAnswerText(node) }))
   ];
   const transcript = globalThis.__agHandoffUI

@@ -136,10 +136,28 @@ async function waitForCondition(checkFn, timeoutMs = 2000, intervalMs = 30) {
 }
 
 function closeMenus() {
-  if (typeof document !== 'undefined' && typeof document.dispatchEvent === 'function' && typeof KeyboardEvent === 'function') {
-    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true }));
-    document.dispatchEvent(new KeyboardEvent('keyup', { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true }));
+  if (typeof document !== 'undefined' && typeof KeyboardEvent === 'function') {
+    const evOpts = { key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true, cancelable: true, composed: true };
+    const menus = Array.from(document.querySelectorAll?.('[role="menu"][data-state="open"], [role="menu"]') || []);
+    for (const m of menus) {
+      try { m.dispatchEvent?.(new KeyboardEvent('keydown', evOpts)); } catch {}
+    }
+    try { document.activeElement?.dispatchEvent?.(new KeyboardEvent('keydown', evOpts)); } catch {}
+    if (typeof document.dispatchEvent === 'function') {
+      document.dispatchEvent(new KeyboardEvent('keydown', evOpts));
+      document.dispatchEvent(new KeyboardEvent('keyup', evOpts));
+    }
   }
+}
+
+async function closeMenusAndWait(timeoutMs = 350) {
+  const hasVisibleMenu = () => Array.from(document.querySelectorAll?.('[role="menu"][data-state="open"], [role="menu"]') || []).some(isElementVisible);
+  for (let i = 0; i < 3; i++) {
+    if (!hasVisibleMenu()) return true;
+    closeMenus();
+    await sleep(45);
+  }
+  return Boolean(await waitForCondition(() => !hasVisibleMenu(), timeoutMs, 40));
 }
 
 /**
@@ -617,7 +635,10 @@ function detectClaudeRateOrLengthError() {
     'exceeds the maximum length',
     'prompt is too long',
     'input is too long',
-    'exceeds message length'
+    'exceeds message length',
+    'length limit for this chat',
+    'reached its maximum length',
+    'exceed the length limit'
   ];
   for (const trigger of lengthTriggers) {
     if (lower.includes(trigger)) {
@@ -847,17 +868,17 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   }
 
   if (request.type === 'MOUNT_HANDOFF_PILL') {
+    const mountOpts = {
+      provider: 'claude',
+      extractTranscriptFn: extractClaudeConversationTranscript,
+      onContinueInNextAccount: triggerPersonalClaudeAccountContinuation,
+      detectLimitFn: detectClaudeRateOrLengthError
+    };
     if (globalThis.__agHandoffUI && typeof globalThis.__agHandoffUI.ensureReverseHandoffWidgetMounted === 'function') {
-      globalThis.__agHandoffUI.ensureReverseHandoffWidgetMounted({
-        provider: 'claude',
-        extractTranscriptFn: extractClaudeConversationTranscript
-      });
+      globalThis.__agHandoffUI.ensureReverseHandoffWidgetMounted(mountOpts);
       sendResponse({ ok: true });
     } else if (globalThis.__agHandoffUI && typeof globalThis.__agHandoffUI.mountReverseHandoffWidget === 'function') {
-      globalThis.__agHandoffUI.mountReverseHandoffWidget({
-        provider: 'claude',
-        extractTranscriptFn: extractClaudeConversationTranscript
-      });
+      globalThis.__agHandoffUI.mountReverseHandoffWidget(mountOpts);
       sendResponse({ ok: true });
     } else {
       sendResponse({ ok: false, error: 'handoff UI not loaded' });
@@ -1226,12 +1247,13 @@ Reply with exactly one block, wrapped in a four-backtick xml fence:
   // Non-blocking, decoupled grouping: track BK chat ID and move via native sidebar "Move to group" -> "Antigravity"
   if (result && result.success && !isEphemeral && !window.location.pathname.includes('/incognito')) {
     try {
-      await waitForCondition(() => window.location.pathname.startsWith('/chat/'), 2500, 100);
+      await waitForCondition(() => window.location.pathname.startsWith('/chat/'), 3000, 100);
       await trackBkClaudeChat(result.chatUrl || window.location.href);
       const grp = await Promise.race([
         ensureChatInAntigravityGroup('Antigravity'),
-        sleep(10000).then(() => ({ success: false, groupPending: true, reason: 'group_timeout' }))
+        sleep(25000).then(() => ({ success: false, groupPending: true, reason: 'group_timeout' }))
       ]);
+      remoteTraceClaude(`[Group] Result: ${JSON.stringify({ success: grp?.success, method: grp?.method, alreadyInGroup: grp?.alreadyInGroup, verifiedInFolder: grp?.verifiedInFolder, appendedCount: grp?.appendedCount, reason: grp?.reason })}`);
       result.groupResult = grp;
     } catch (e) {
       console.warn('[AI Brain Bridge] Group sync warning:', e.message);
@@ -1340,7 +1362,22 @@ async function trackBkClaudeChat(explicitUrl = '') {
   const id = parseClaudeChatId(explicitUrl || (typeof window !== 'undefined' ? window.location.href : ''));
   if (!id) return false;
   const list = await loadTrackedBkClaudeChats();
-  const next = [{ id, path: `/chat/${id}`, addedAt: Date.now() }, ...list.filter(c => c && c.id !== id)].slice(0, 200);
+  const prev = list.find(c => c && c.id === id);
+  const next = [{ id, path: `/chat/${id}`, addedAt: prev?.addedAt || Date.now(), grouped: Boolean(prev?.grouped) }, ...list.filter(c => c && c.id !== id)].slice(0, 200);
+  await new Promise((resolve) => {
+    try { chrome.storage.local.set({ [BK_CLAUDE_TRACKED_CHATS_KEY]: next }, resolve); } catch { resolve(); }
+  });
+  return true;
+}
+
+async function markBkClaudeChatGrouped(chatPathOrUrl = '', grouped = true) {
+  const id = parseClaudeChatId(chatPathOrUrl);
+  if (!id) return false;
+  const list = await loadTrackedBkClaudeChats();
+  const idx = list.findIndex(c => c && c.id === id);
+  const next = idx >= 0
+    ? list.map((c, i) => (i === idx ? { ...c, grouped: Boolean(grouped), groupedAt: Date.now() } : c))
+    : [{ id, path: `/chat/${id}`, addedAt: Date.now(), grouped: Boolean(grouped), groupedAt: Date.now() }, ...list].slice(0, 200);
   await new Promise((resolve) => {
     try { chrome.storage.local.set({ [BK_CLAUDE_TRACKED_CHATS_KEY]: next }, resolve); } catch { resolve(); }
   });
@@ -1570,11 +1607,13 @@ async function waitForClaudeResponse(initialCount, timeoutMs, baselineStreamDone
       remoteTraceClaude(`Wait diag@12s: msgs=${messages.length}/${initialCount} started=${hasStartedStreaming} stop=${!!stopBtn} sseActive=${sseGenerationActive} sseDone=${sseStreamDoneAt > baselineStreamDoneAt} lastLen=${lastText.length} url=${window.location.href} tail=${JSON.stringify(bodyTail)}`);
     }
 
+    const bodyDoneHint = !stopBtn && initialCount === 0 && messages.length === 0 && Date.now() - startTime >= 10000 && /\/chat\/[0-9a-f-]+/i.test(window.location.href || '');
     const sseFinishedNoDom = sseStreamDoneAt > baselineStreamDoneAt && !stopBtn && !sseGenerationActive && (messages.length <= initialCount || !lastText);
-    if (sseFinishedNoDom && Date.now() - apiFallbackTriedAt >= 1500) {
+    if ((sseFinishedNoDom || bodyDoneHint) && Date.now() - apiFallbackTriedAt >= 3000) {
       apiFallbackTriedAt = Date.now();
       const apiText = await fetchLatestClaudeReplyFromApi();
       if (apiText) {
+        remoteTraceClaude(`Wait resolved via conv API (${apiText.length} chars)`);
         return {
           success: true,
           responseText: apiText,
@@ -1656,23 +1695,30 @@ function checkRateLimit() {
   return err ? err.message : null;
 }
 
-function waitForElement(selectors, timeoutMs = 5000) {
+function waitForElement(selectors, timeoutMs = 5000, pollMs = 250) {
+  const findMatch = () => {
+    for (const sel of selectors) {
+      const el = document.querySelector(sel);
+      if (el) return el;
+    }
+    return null;
+  };
+  const immediate = findMatch();
+  if (immediate) return Promise.resolve(immediate);
   return new Promise((resolve) => {
     const start = Date.now();
     const interval = setInterval(() => {
-      for (const sel of selectors) {
-        const el = document.querySelector(sel);
-        if (el) {
-          clearInterval(interval);
-          resolve(el);
-          return;
-        }
+      const el = findMatch();
+      if (el) {
+        clearInterval(interval);
+        resolve(el);
+        return;
       }
       if (Date.now() - start > timeoutMs) {
         clearInterval(interval);
         resolve(null);
       }
-    }, 250);
+    }, Math.max(25, Number(pollMs) || 250));
   });
 }
 
@@ -1742,11 +1788,11 @@ function findGroupHeader(groupName = 'Antigravity') {
   const normTarget = normalizeGroupName(groupName);
   const scope = document.querySelector('nav, aside, [role="navigation"]') || document;
 
-  // 1. Direct check on [data-group-name]
-  const dataGroupEls = Array.from(scope.querySelectorAll('[data-group-name]')).filter(el => {
+  // 1. Direct check on [data-group-label], [data-group-name], or [data-section-name]
+  const dataGroupEls = Array.from(scope.querySelectorAll('[data-group-label], [data-group-name], [data-section-name]')).filter(el => {
     if (!isElementVisible(el)) return false;
     if (el.closest?.('a[href*="/chat/"], [role="menu"], [role="dialog"], main')) return false;
-    const txt = normalizeGroupName(el.getAttribute('data-group-name') || el.innerText || '');
+    const txt = normalizeGroupName(el.getAttribute('data-group-label') || el.getAttribute('data-group-name') || el.getAttribute('data-section-name') || el.innerText || '');
     return txt === normTarget || txt.startsWith(normTarget);
   });
   if (dataGroupEls.length > 0) return dataGroupEls[0];
@@ -1779,45 +1825,100 @@ async function ensureSidebarGroupedByCustom(forceCheck = false) {
     const existingHeader = findGroupHeader('Antigravity');
     if (existingHeader && !forceCheck) return true;
 
-    // Find the grouping/filter button (3 horizontal lines / sliders / filter icon next to sidebar header)
     const navScope = document.querySelector('nav, aside, [role="navigation"]');
     const navButtons = navScope
       ? Array.from(navScope.querySelectorAll('button, [role="button"]'))
       : [];
     const globalFilterBtns = Array.from(document.querySelectorAll('button[aria-label*="sort" i], button[aria-label*="group" i], button[aria-label*="filter" i]'));
     const filterBtn = [...navButtons, ...globalFilterBtns].find(b => {
-      if (!isElementVisible(b)) return false;
+      if (!isElementVisible(b) || b.closest?.('main, form, fieldset, a[href*="/chat/"]')) return false;
       const t = (b.innerText || b.textContent || '').trim();
       const label = (b.getAttribute?.('aria-label') || '').toLowerCase();
+      if (/upgrade|account|profile|new chat|sidebar/i.test(label)) return false;
       return t === '☰' || t === '≡' || label.includes('group') || label.includes('sort') || label.includes('filter');
     });
 
-    if (filterBtn) {
+    if (!filterBtn) return false;
+
+    try {
+      await closeMenusAndWait(200);
       pointerClick(filterBtn);
       await sleep(220);
-      const findCustomOpt = () => Array.from(document.querySelectorAll('[role="menuitem"], [role="menuitemradio"], [role="option"], [data-radix-collection-item], button, div[role="button"]')).find(el => {
-        if (!isElementVisible(el)) return false;
-        const t = (el.innerText || el.textContent || '').trim().toLowerCase();
-        return t.includes('group by custom') || t === 'custom' || t.includes('custom group') || (t.includes('custom') && t.includes('group'));
-      });
-      let customItem = findCustomOpt();
-      if (!customItem && typeof filterBtn.click === 'function') {
+
+      const getMenuEls = () => Array.from(document.querySelectorAll(
+        '[role="menuitem"], [role="menuitemradio"], [role="option"], [data-radix-collection-item]'
+      )).filter(el => isElementVisible(el) && !el.closest?.('nav, main, aside') && Boolean(el.closest?.('[role="menu"], [data-radix-popper-content-wrapper]')));
+
+      let items = getMenuEls();
+      if (items.length === 0 && typeof filterBtn.click === 'function') {
         filterBtn.click();
         await sleep(220);
-        customItem = findCustomOpt();
+        items = getMenuEls();
       }
-      if (customItem) {
-        pointerClick(customItem);
-        if (customItem.parentElement && typeof customItem.click === 'function') {
-          await sleep(60);
-          if (isElementVisible(customItem)) customItem.click();
+
+      // Only treat multi-line / aria-haspopup "Group by" items as parent submenu triggers (flat "Group by Custom" is a leaf option).
+      const groupByParent = items.find(el => {
+        const t = (el.innerText || el.textContent || '').trim().toLowerCase();
+        if (t === 'group by custom') return false;
+        return t === 'group by' || t.includes('group by\n')
+          || (t.startsWith('group by') && (el.hasAttribute?.('aria-controls') || el.hasAttribute?.('aria-haspopup')));
+      });
+
+      if (groupByParent) {
+        const parentTxt = (groupByParent.innerText || groupByParent.textContent || '').trim().toLowerCase();
+        if (parentTxt.includes('custom')) {
+          return true;
         }
-        await sleep(300);
+        groupByParent.focus?.();
+        triggerSubmenu(groupByParent);
+        pressKey(groupByParent, 'ArrowRight', 'ArrowRight', 39);
+        await sleep(140);
+        pointerClick(groupByParent);
+        await sleep(200);
+        items = getMenuEls();
+      }
+
+      const customLeaf = items.find(el => {
+        const t = (el.innerText || el.textContent || '').trim().toLowerCase();
+        if ((t.startsWith('group by') && t !== 'group by custom') || t.startsWith('sort by')) return false;
+        return t === 'custom groups' || t === 'custom sections' || t === 'custom' || t === 'group by custom' || t.includes('custom group') || t.includes('custom section');
+      });
+
+      if (customLeaf) {
+        const alreadyChecked = customLeaf.getAttribute?.('aria-checked') === 'true'
+          || customLeaf.getAttribute?.('data-state') === 'checked'
+          || customLeaf.getAttribute?.('aria-selected') === 'true';
+        if (!alreadyChecked) {
+          pointerClick(customLeaf);
+          if (customLeaf.parentElement && typeof customLeaf.click === 'function') {
+            await sleep(60);
+            if (isElementVisible(customLeaf)) customLeaf.click();
+          }
+          await sleep(250);
+        }
         return true;
       }
-      closeMenus();
+    } finally {
+      await closeMenusAndWait(350);
     }
   } catch {}
+  return false;
+}
+
+function hasSiblingGroupHeading(container, headerEl, targetGroupName = 'Antigravity') {
+  if (!container || !container.querySelectorAll) return false;
+  const normTarget = normalizeGroupName(targetGroupName);
+  const headings = Array.from(container.querySelectorAll('h1, h2, h3, h4, summary, [role="heading"], button[aria-expanded], [data-group-label], [data-group-name], [data-section-name]'));
+  for (const h of headings) {
+    if (!h || h === headerEl || h.contains?.(headerEl) || headerEl.contains?.(h)) continue;
+    if (h.closest?.('a[href*="/chat/"]') && !h.hasAttribute?.('data-group-label') && !h.hasAttribute?.('data-group-name') && !h.hasAttribute?.('data-section-name')) continue;
+    const raw = (h.getAttribute?.('data-group-label') || h.getAttribute?.('data-group-name') || h.getAttribute?.('data-section-name') || h.innerText || h.textContent || '').replace(/\s+/g, ' ').trim();
+    if (!raw || raw.length > 40) continue;
+    const norm = normalizeGroupName(raw);
+    if (norm && norm !== normTarget && !isAntiGravityGroup(raw)) {
+      return true;
+    }
+  }
   return false;
 }
 
@@ -1827,38 +1928,56 @@ async function ensureSidebarGroupedByCustom(forceCheck = false) {
 function isChatInFolder(headerEl, currentPath) {
   if (!headerEl || !currentPath) return false;
 
+  if (headerEl.hasAttribute?.('data-group-label') || headerEl.hasAttribute?.('data-group') || headerEl.hasAttribute?.('data-folder')) {
+    return !!headerEl.querySelector?.(`a[href*="${currentPath}"]`);
+  }
+
+  const isBoundary = (el) => !el || el.tagName === 'NAV' || el.tagName === 'ASIDE' || el === document.body
+    || Boolean(el.getAttribute?.('data-testid')?.includes('recents'));
+
   let container = headerEl.parentElement;
-  while (container && container.tagName !== 'NAV' && !container.getAttribute?.('data-testid')?.includes('recents') && container !== document.body) {
-    const txt = (container.innerText || container.textContent || '').toLowerCase();
-    // Stop immediately if we walked up to a shared ancestor wrapping Ungrouped as well!
-    if (/\bungrouped\b/i.test(txt)) {
+  let depth = 0;
+  while (container && !isBoundary(container) && depth < 6) {
+    if (hasSiblingGroupHeading(container, headerEl)) {
       break;
     }
-
+    const ulCount = container.querySelectorAll ? container.querySelectorAll('ul').length : 0;
+    if (ulCount > 1) {
+      break;
+    }
     const isFolderWrap = container.classList?.contains('folder') || container.classList?.contains('group') ||
                          container.getAttribute?.('data-folder') || container.getAttribute?.('data-group');
     if (isFolderWrap) {
       return !!container.querySelector(`a[href*="${currentPath}"]`);
     }
-
-    const hasSiblingGroupHeader = Array.from(container.children || []).filter(ch => {
-      const t = (ch.innerText || ch.textContent || '').trim();
-      return t && ch.querySelector?.('ul, a[href*="/chat/"]') && !isAntiGravityGroup(t);
-    }).length > 0;
-    if (hasSiblingGroupHeader) break;
-
     if (container.querySelector(`a[href*="${currentPath}"]`)) {
       return true;
     }
     container = container.parentElement;
+    depth++;
   }
 
-  const sibling = headerEl.closest?.('div, li, summary')?.nextElementSibling;
-  if (sibling && !sibling.getAttribute?.('data-testid')?.includes('recents')) {
-    const sibTxt = (sibling.innerText || sibling.textContent || '').toLowerCase();
-    if (!/\bungrouped\b/i.test(sibTxt) && sibling.querySelector?.(`a[href*="${currentPath}"]`)) {
-      return true;
+  let anchor = headerEl.closest?.('button, h1, h2, h3, h4, div, li, summary') || headerEl;
+  for (let i = 0; i < 3 && anchor && !isBoundary(anchor); i++) {
+    // Once an anchor already contains a chat list/link (its own folder body), its sibling belongs to the next section.
+    if (anchor.querySelector?.('ul, a[href*="/chat/"]')) {
+      break;
     }
+    const sibling = anchor.nextElementSibling;
+    if (sibling && !isBoundary(sibling) && !hasSiblingGroupHeading(sibling, headerEl)) {
+      const ariaCtrl = anchor.getAttribute?.('aria-controls');
+      if (ariaCtrl && sibling.id && sibling.id !== ariaCtrl) {
+        anchor = anchor.parentElement;
+        continue;
+      }
+      const sibHead = (sibling.matches?.('h1, h2, h3, h4, [role="heading"], [data-group-name]')
+        ? (sibling.innerText || sibling.textContent || '').trim()
+        : '');
+      if (!sibHead && sibling.querySelector?.(`a[href*="${currentPath}"]`)) {
+        return true;
+      }
+    }
+    anchor = anchor.parentElement;
   }
 
   return false;
@@ -1884,27 +2003,52 @@ async function fillAndSubmitNewGroupModal(groupName = 'Antigravity') {
       if (!isElementVisible(el)) return false;
       const t = (el.innerText || el.textContent || '').toLowerCase();
       if (t.includes('new project') || t.includes('create project') || t.includes('delete chat')) return false;
-      if (t.includes('new group')) return true;
+      if (t.includes('new group') || t.includes('create group') || t.includes('new section') || t.includes('create section') || t.includes('add section') || t.includes('section name') || t.includes('group name')) return true;
       const inp = el.querySelector('input:not([type="file"]):not([type="hidden"]):not([type="checkbox"]):not([type="radio"])');
-      return !!(inp && /group/i.test(inp.getAttribute?.('placeholder') || '') && t.includes('group'));
+      return !!(inp && (/group|section|name/i.test(inp.getAttribute?.('placeholder') || '') || t.includes('group') || t.includes('section')));
     });
 
-    for (let m = 0; m < 30; m++) {
+    const isUsableNameInput = (i) => {
+      if (!i || !isElementVisible(i)) return false;
+      const tp = (i.getAttribute?.('type') || i.type || 'text').toLowerCase();
+      if (['file', 'hidden', 'checkbox', 'radio', 'search'].includes(tp)) return false;
+      const hint = `${i.getAttribute?.('placeholder') || ''} ${i.getAttribute?.('aria-label') || ''}`.toLowerCase();
+      if (/search|filter|find/.test(hint)) return false;
+      return true;
+    };
+
+    const modalDeadline = Date.now() + 2600;
+    while (true) {
       dialog = findGroupDialog();
 
-      if (document.activeElement && document.activeElement.tagName === 'INPUT' && !document.activeElement.closest?.('nav') && dialog?.contains?.(document.activeElement)) {
-        nameInput = document.activeElement;
+      if (document.activeElement && document.activeElement.tagName === 'INPUT' && isUsableNameInput(document.activeElement)) {
+        if (!document.activeElement.closest?.('nav') || globalThis.__agCreatingClaudeGroup) {
+          nameInput = document.activeElement;
+        }
       }
 
       if (dialog && !nameInput) {
-        nameInput = Array.from(dialog.querySelectorAll('input')).find(i => !['file', 'hidden', 'checkbox', 'radio'].includes((i.getAttribute?.('type') || i.type || '').toLowerCase())) || null;
+        nameInput = Array.from(dialog.querySelectorAll('input')).find(isUsableNameInput) || null;
       }
 
-      if (nameInput) break;
+      if (!nameInput && globalThis.__agCreatingClaudeGroup) {
+        const navScope = document.querySelector('nav, aside, [role="navigation"]');
+        if (navScope) {
+          nameInput = Array.from(navScope.querySelectorAll('input')).find(isUsableNameInput) || null;
+        }
+      }
+
+      if (nameInput || Date.now() >= modalDeadline) break;
       await sleep(80);
     }
 
     if (!nameInput) {
+      try {
+        const visDialogs = Array.from(document.querySelectorAll('[role="dialog"], [role="alertdialog"], div[class*="modal"], [data-radix-popper-content-wrapper], [role="menu"]')).filter(isElementVisible).map(d => (d.innerText || d.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 60));
+        const visInputs = Array.from(document.querySelectorAll('input, textarea, [contenteditable="true"]')).filter(isElementVisible).map(i => `${i.tagName}:${i.type || ''}:${i.getAttribute?.('placeholder') || ''}`).slice(0, 4);
+        const ae = document.activeElement;
+        remoteTraceClaude(`[Group] NO INPUT dlgs=${JSON.stringify(visDialogs)} inps=${JSON.stringify(visInputs)} act=${ae?.tagName || 'none'}`);
+      } catch {}
       console.warn('[AI Brain Bridge] Could not find input in New Group modal');
       return false;
     }
@@ -1952,20 +2096,21 @@ async function fillAndSubmitNewGroupModal(groupName = 'Antigravity') {
     const isCreateBtn = (b) => {
       if (!isElementVisible(b)) return false;
       const t = (b.textContent || b.innerText || b.getAttribute?.('aria-label') || '').replace(/\s+/g, ' ').trim().toLowerCase();
-      return (t.includes('create group') || t === 'create') && !t.includes('cancel');
+      return (t.includes('create group') || t.includes('create section') || t === 'create' || t === 'save' || t === 'add' || t === 'done' || t === 'confirm') && !t.includes('cancel');
     };
 
     let createBtn = null;
-    for (let w = 0; w < 35; w++) {
-      const scope = findGroupDialog() || dialog || document;
+    const btnDeadline = Date.now() + 1800;
+    while (true) {
+      const scope = findGroupDialog() || dialog || nameInput.closest?.('form, div') || document;
       createBtn = Array.from(scope.querySelectorAll('button, [role="button"], input[type="submit"]')).find(isCreateBtn);
-      if (createBtn && !createBtn.disabled && createBtn.getAttribute?.('aria-disabled') !== 'true') {
+      if ((createBtn && !createBtn.disabled && createBtn.getAttribute?.('aria-disabled') !== 'true') || Date.now() >= btnDeadline) {
         break;
       }
       await sleep(50);
     }
 
-    const isDialogDismissed = () => !findGroupDialog();
+    const isDialogDismissed = () => (dialog ? !findGroupDialog() : !isElementVisible(nameInput));
 
     const rungs = [
       ['pointerClick', () => createBtn && pointerClick(createBtn)],
@@ -2009,7 +2154,7 @@ async function checkAndHandleGroupModal() {
   const dialog = Array.from(document.querySelectorAll('[role="dialog"], [role="alertdialog"], div[class*="modal"]')).find(el => {
     if (!isElementVisible(el)) return false;
     const t = (el.innerText || el.textContent || '').toLowerCase();
-    return t.includes('new group') && !t.includes('project');
+    return (t.includes('new group') || t.includes('new section') || t.includes('create section')) && !t.includes('project');
   });
 
   if (!dialog) return;
@@ -2065,11 +2210,22 @@ function findRowForChatLink(chatLink) {
 
 function findDotsBtnInRow(row) {
   if (!row || !row.querySelectorAll) return null;
-  const btns = Array.from(row.querySelectorAll('button'));
-  return btns.find(b => b.hasAttribute?.('aria-haspopup') || /more|menu|option|action/i.test(b.getAttribute?.('aria-label') || ''))
-    || btns.find(b => b.hasAttribute?.('data-cds-icon-only') || b.getAttribute?.('data-cds') === 'Button')
-    || btns.find(b => !b.querySelector?.('a') && isElementVisible(b))
-    || btns[0]
+  const btns = Array.from(row.querySelectorAll('button, [role="button"]'));
+  const hasBox = (b) => {
+    if (!b || b.style?.display === 'none' || b.style?.visibility === 'hidden') return false;
+    try {
+      const r = b.getBoundingClientRect();
+      return r.width > 0 && r.height > 0;
+    } catch {
+      return isElementVisible(b);
+    }
+  };
+  const isNonMenuRowAction = (b) => /star|unstar|favorite|pin|unpin|select|check|edit|rename/i.test(b.getAttribute?.('aria-label') || '');
+  return btns.find(b => !b.querySelector?.('a') && !isNonMenuRowAction(b) && (b.hasAttribute?.('aria-haspopup') || /more|menu|option|action/i.test(b.getAttribute?.('aria-label') || '')))
+    || btns.find(b => !isNonMenuRowAction(b) && (b.hasAttribute?.('data-cds-icon-only') || b.getAttribute?.('data-cds') === 'Button'))
+    || btns.find(b => !b.querySelector?.('a') && !isNonMenuRowAction(b) && isElementVisible(b))
+    || btns.find(b => !b.querySelector?.('a') && !isNonMenuRowAction(b) && hasBox(b))
+    || btns.find(b => !b.querySelector?.('a'))
     || null;
 }
 
@@ -2082,6 +2238,7 @@ async function ensureChatInAntigravityGroup(groupName = 'Antigravity', options =
   const trace = [];
   const log = (msg, data = null) => {
     console.log(`[AI Brain Bridge] [Group] ${msg}`, data || '');
+    remoteTraceClaude(`[Group] ${msg}${data ? ' ' + JSON.stringify(data) : ''}`);
     trace.push({ msg, data: data ? JSON.parse(JSON.stringify(data)) : null, ts: Date.now() });
   };
 
@@ -2096,24 +2253,121 @@ async function ensureChatInAntigravityGroup(groupName = 'Antigravity', options =
   }
 
   let createdFreshGroup = false;
+  const startDeadline = Date.now() + 18000;
+
+  const isChatRowActionMenu = (menuEl) => {
+    if (!menuEl || !isElementVisible(menuEl)) return false;
+    const raw = (menuEl.innerText || menuEl.textContent || '').toLowerCase();
+    if (!raw.trim()) return false;
+    if (/group by|sort by|log out|upgrade plan|get apps/i.test(raw)) return false;
+    return /move to group|move to section|rename|delete|star|pin|favorite|add to project|select|archive|mark as unread/i.test(raw);
+  };
 
   const findVisibleMenu = () => {
-    const menu = Array.from(document.querySelectorAll('[role="menu"][data-state="open"], [role="menu"]')).find(isElementVisible);
-    if (menu) return menu;
-    const item = Array.from(document.querySelectorAll('[role="menuitem"], [role="menuitemradio"], [data-radix-collection-item]')).find(isElementVisible);
+    const menus = Array.from(document.querySelectorAll('[role="menu"][data-state="open"], [role="menu"]')).filter(isElementVisible);
+    const chatMenu = menus.find(isChatRowActionMenu);
+    if (chatMenu) return chatMenu;
+    const item = Array.from(document.querySelectorAll('[role="menuitem"], [role="menuitemradio"], [data-radix-collection-item]')).find(el => {
+      if (!isElementVisible(el)) return false;
+      const t = (el.innerText || el.textContent || '').toLowerCase();
+      return /move to group|move to section|rename|delete|star|pin|favorite|add to project|select|archive|mark as unread/i.test(t) && !/group by|sort by/.test(t);
+    });
     return item ? (item.closest?.('[role="menu"]') || item.parentElement || item) : null;
   };
+
+  async function ensureSidebarExpanded() {
+    if (findSidebarChatLink(currentPath) || findGroupHeader(groupName)) return true;
+    const navEl = document.querySelector('nav, aside, [role="navigation"]');
+    const navRect = navEl?.getBoundingClientRect ? navEl.getBoundingClientRect() : null;
+    if (navEl && navRect && navRect.width >= 120 && navEl.querySelector?.('a[href*="/chat/"]')) {
+      return true;
+    }
+    const toggleBtn = Array.from(document.querySelectorAll('button, [role="button"]')).find(el => {
+      if (!isElementVisible(el) || el.closest?.('main, form, fieldset')) return false;
+      const aria = `${el.getAttribute?.('aria-label') || ''} ${el.getAttribute?.('data-testid') || ''}`.toLowerCase();
+      if (!/sidebar|navigation|drawer|panel/.test(aria)) return false;
+      return el.getAttribute?.('aria-expanded') !== 'true';
+    });
+    if (toggleBtn) {
+      log('Sidebar appears collapsed; opening sidebar...');
+      pointerClick(toggleBtn);
+      await sleep(200);
+      if (!findSidebarChatLink(currentPath) && typeof toggleBtn.click === 'function') {
+        toggleBtn.click();
+      }
+      await waitForCondition(() => Boolean(findSidebarChatLink(currentPath) || document.querySelector('nav a[href*="/chat/"]')), 900, 100);
+      return true;
+    }
+    return false;
+  }
+
+  async function expandGroupFolderIfCollapsed(headerEl) {
+    if (!headerEl) return;
+    const toggle = headerEl.closest?.('button, [aria-expanded], summary') || headerEl;
+    if (toggle?.getAttribute?.('aria-expanded') === 'false') {
+      log(`Group header "${groupName}" is collapsed; expanding...`);
+      pointerClick(toggle);
+      await sleep(220);
+      if (toggle.getAttribute?.('aria-expanded') === 'false' && typeof toggle.click === 'function') {
+        toggle.click();
+        await sleep(200);
+      }
+    }
+  }
 
   async function performMoveToGroup(targetPath, attemptCount = 1) {
     log(`performMoveToGroup attempt ${attemptCount} for ${targetPath}`);
     const quarantineEvents = ['pointermove', 'pointerdown', 'pointerup', 'mousedown', 'mouseup'];
     const swallowTrustedMouse = (e) => { if (e && e.isTrusted) e.stopImmediatePropagation(); };
+    let quarantineActive = false;
+    const enableQuarantine = () => {
+      if (quarantineActive) return;
+      quarantineEvents.forEach(t => window.addEventListener(t, swallowTrustedMouse, true));
+      quarantineActive = true;
+    };
+    const disableQuarantine = () => {
+      if (!quarantineActive) return;
+      quarantineEvents.forEach(t => window.removeEventListener(t, swallowTrustedMouse, true));
+      quarantineActive = false;
+    };
+
+    const sendCdpClick = async (el) => {
+      if (!el || typeof chrome === 'undefined' || !chrome.runtime?.sendMessage) return { ok: false };
+      const r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+      if (!r || r.width <= 0 || r.height <= 0) return { ok: false };
+      disableQuarantine();
+      try {
+        return await new Promise((resolve) => {
+          let settled = false;
+          const timer = setTimeout(() => { if (!settled) { settled = true; resolve({ ok: false, timedOut: true }); } }, 2000);
+          try {
+            chrome.runtime.sendMessage({
+              type: 'EXECUTE_CDP_SEND',
+              clickOnly: true,
+              x: r.left + r.width / 2,
+              y: r.top + r.height / 2
+            }, (resp) => {
+              if (!settled) {
+                settled = true;
+                clearTimeout(timer);
+                resolve(resp || { ok: false });
+              }
+            });
+          } catch {
+            if (!settled) { settled = true; clearTimeout(timer); resolve({ ok: false }); }
+          }
+        });
+      } finally {
+        enableQuarantine();
+      }
+    };
 
     try {
-      quarantineEvents.forEach(t => window.addEventListener(t, swallowTrustedMouse, true));
+      await closeMenusAndWait(350);
+      enableQuarantine();
       const baseEv = { bubbles: true, cancelable: true, composed: true, view: window };
 
-      const waitBudgetMs = targetPath === currentPath ? 3500 : 600;
+      const waitBudgetMs = targetPath === currentPath ? 4500 : 600;
       const chatLink = await waitForCondition(() => findSidebarChatLink(targetPath), waitBudgetMs, 150);
       if (!chatLink) {
         log(`Sidebar link not found for ${targetPath}`);
@@ -2136,7 +2390,13 @@ async function ensureChatInAntigravityGroup(groupName = 'Antigravity', options =
         log('Found sidebar row menu button, activating...');
         pointerClick(dotsBtn);
         openMenu = await waitForCondition(findVisibleMenu, 450, 50);
+        if (!openMenu) {
+          await closeMenusAndWait(180);
+          await sendCdpClick(dotsBtn);
+          openMenu = await waitForCondition(findVisibleMenu, 450, 50);
+        }
         if (!openMenu && typeof dotsBtn.click === 'function') {
+          await closeMenusAndWait(180);
           dotsBtn.click();
           openMenu = await waitForCondition(findVisibleMenu, 350, 50);
         }
@@ -2147,6 +2407,7 @@ async function ensureChatInAntigravityGroup(groupName = 'Antigravity', options =
       }
 
       if (!openMenu && row) {
+        await closeMenusAndWait(180);
         const r = row.getBoundingClientRect ? row.getBoundingClientRect() : { left: 10, top: 10, height: 24 };
         row.dispatchEvent(new MouseEvent('contextmenu', {
           ...baseEv,
@@ -2158,24 +2419,25 @@ async function ensureChatInAntigravityGroup(groupName = 'Antigravity', options =
         openMenu = await waitForCondition(findVisibleMenu, 350, 50);
       }
 
-      // Strictly match ONLY "Move to group" (NEVER "Add to project"!)
-      const menuItems = Array.from(document.querySelectorAll('[role="menuitem"], [role="menuitemradio"], [data-radix-collection-item], button, div[role="button"]')).filter(el => {
+      // Strictly match ONLY "Move to group" inside the opened menu (NEVER scan unrelated sidebar/footer buttons or click "Add to project")
+      const itemScope = openMenu && typeof openMenu.querySelectorAll === 'function' ? openMenu : document;
+      const menuItems = Array.from(itemScope.querySelectorAll('[role="menuitem"], [role="menuitemradio"], [data-radix-collection-item], button, div[role="button"]')).filter(el => {
         if (!isElementVisible(el) || el.closest?.('nav') || el.closest?.('main')) return false;
         return true;
       });
 
       const moveOpt = menuItems.find(el => {
         const t = (el.innerText || el.textContent || '').trim().toLowerCase();
-        return (t.startsWith('move to group') || t === 'move to group' || t.includes('move to group')) && !t.includes('project');
+        return (t.includes('move to group') || t.includes('move to section')) && !t.includes('project');
       });
 
       if (!moveOpt) {
-        log('Could not find "Move to group" menu item (refusing Add to project fallback)');
+        log('Could not find "Move to group/section" menu item (refusing Add to project fallback)', { seen: menuItems.map(m => (m.innerText || '').trim().slice(0, 30)).slice(0, 10) });
         closeMenus();
         return { success: false, reason: 'move_to_group_not_found' };
       }
 
-      log(`Found "Move to group": "${(moveOpt.innerText || moveOpt.textContent || '').trim()}". Triggering submenu...`);
+      log(`Found group/section trigger: "${(moveOpt.innerText || moveOpt.textContent || '').trim()}". Triggering submenu...`);
       moveOpt.focus?.();
       triggerSubmenu(moveOpt);
       pressKey(moveOpt, 'ArrowRight', 'ArrowRight', 39);
@@ -2200,22 +2462,35 @@ async function ensureChatInAntigravityGroup(groupName = 'Antigravity', options =
             const elMenu = el.closest?.('[role="menu"]');
             if (parentMenu && elMenu && elMenu === parentMenu) return false;
             const t = (el.innerText || el.textContent || '').trim().toLowerCase();
-            return !['pin', 'star', 'favorite', 'rename', 'add to project', 'move to project', 'move to group', 'delete', 'more options'].some(p => t.startsWith(p));
+            return !['pin', 'star', 'favorite', 'rename', 'mark as unread', 'archive', 'add to project', 'move to project', 'move to group', 'move to section', 'delete', 'more options'].some(p => t.startsWith(p));
           });
         }
 
         antigravityItem = externalItems.find(el => {
           const txt = el.innerText || el.textContent || '';
-          if (/new\s+group|create\s+group/i.test(txt)) return false;
+          if (/new\s+(?:group|section)|create\s+(?:group|section)/i.test(txt)) return false;
           return isAntiGravityGroup(txt) || (groupName !== 'Antigravity' && txt.trim().toLowerCase() === groupName.toLowerCase());
         });
-        newGroupItem = externalItems.find(el => /new\s+group|create\s+group/i.test(el.innerText || el.textContent || ''));
+        // Pick the actual action item (data-testid="new-custom-group" or menuitem without aria-checked) rather than an existing section literally named "New section"
+        newGroupItem = externalItems.find(el => el.getAttribute?.('data-testid') === 'new-custom-group')
+          || externalItems.find(el => {
+            const role = (el.getAttribute?.('role') || '').toLowerCase();
+            if (role === 'menuitemradio' || el.hasAttribute?.('aria-checked')) return false;
+            return /new\s+(?:group|section)|create\s+(?:group|section)/i.test(el.innerText || el.textContent || '');
+          })
+          || externalItems.find(el => {
+            const role = (el.getAttribute?.('role') || '').toLowerCase();
+            if (role === 'menuitemradio') return false;
+            return /new\s+(?:group|section)|create\s+(?:group|section)/i.test(el.innerText || el.textContent || '');
+          });
 
         if (antigravityItem || newGroupItem) break;
 
         if (w === 1) {
           pointerClick(moveOpt);
           if (typeof moveOpt.click === 'function') moveOpt.click();
+        } else if (w === 3) {
+          await sendCdpClick(moveOpt);
         }
         await sleep(90);
       }
@@ -2231,6 +2506,7 @@ async function ensureChatInAntigravityGroup(groupName = 'Antigravity', options =
           log(`"${groupName}" is already checked in submenu; keeping membership.`);
           closeMenus();
           await ensureSidebarGroupedByCustom();
+          await markBkClaudeChatGrouped(targetPath, true);
           return { success: true, alreadyInGroup: true, method: 'submenu_already_checked', groupName };
         }
 
@@ -2251,32 +2527,51 @@ async function ensureChatInAntigravityGroup(groupName = 'Antigravity', options =
         pointerClick(clickTarget);
         await sleep(220);
         if (isStillOpenMenuItem(clickTarget)) {
-          if (typeof clickTarget.click === 'function') clickTarget.click();
-          await sleep(150);
+          await sendCdpClick(clickTarget);
+          await sleep(180);
+          if (isStillOpenMenuItem(clickTarget)) {
+            if (typeof clickTarget.click === 'function') clickTarget.click();
+            await sleep(150);
+          }
           if (isStillOpenMenuItem(clickTarget)) {
             pressKey(clickTarget, 'Enter', 'Enter', 13);
           }
         }
-        await sleep(300);
+        await sleep(250);
         await ensureSidebarGroupedByCustom();
-        const hdrCheck = findGroupHeader(groupName);
-        const verifiedInFolder = !!(hdrCheck && isChatInFolder(hdrCheck, targetPath));
+        const verifiedInFolder = Boolean(await waitForCondition(() => {
+          const hdrCheck = findGroupHeader(groupName);
+          return hdrCheck && isChatInFolder(hdrCheck, targetPath);
+        }, 900, 120));
         log(`Post-click sidebar folder verification: ${verifiedInFolder}`);
+        if (verifiedInFolder) {
+          await markBkClaudeChatGrouped(targetPath, true);
+        }
         return { success: true, method: 'existing_group_clicked', verifiedInFolder, groupName };
       }
 
       if (newGroupItem) {
         log(`Group "${groupName}" missing; clicking "${(newGroupItem.innerText || newGroupItem.textContent || '').trim()}" to create it...`);
-        const targetBtn = newGroupItem.closest?.('[role="menuitem"], [role="button"], button') || newGroupItem;
+        const targetBtn = newGroupItem.closest?.('[role="menuitem"], [role="menuitemradio"], [role="option"], [role="button"], button') || newGroupItem;
         globalThis.__agCreatingClaudeGroup = true;
         let createdOk = false;
         try {
+          const hasSectionOrGroupPrompt = () => (
+            Array.from(document.querySelectorAll('[role="dialog"], [role="alertdialog"]')).some(isElementVisible)
+            || Boolean(document.activeElement && document.activeElement.tagName === 'INPUT' && isElementVisible(document.activeElement))
+            || Array.from(document.querySelectorAll('nav input, aside input')).some(el => isElementVisible(el) && el.type !== 'search')
+          );
           pointerClick(targetBtn);
-          await sleep(140);
-          const hasDialogYet = Array.from(document.querySelectorAll('[role="dialog"], [role="alertdialog"]')).some(isElementVisible);
+          await sleep(160);
+          let hasDialogYet = hasSectionOrGroupPrompt();
+          if (!hasDialogYet) {
+            await sendCdpClick(targetBtn);
+            await sleep(160);
+            hasDialogYet = hasSectionOrGroupPrompt();
+          }
           if (!hasDialogYet && typeof targetBtn.click === 'function') {
             targetBtn.click();
-            await sleep(140);
+            await sleep(160);
           }
           createdOk = await fillAndSubmitNewGroupModal(groupName);
         } finally {
@@ -2289,7 +2584,9 @@ async function ensureChatInAntigravityGroup(groupName = 'Antigravity', options =
 
         const hdrAfterCreate = findGroupHeader(groupName);
         const alreadyMovedAfterCreate = hdrAfterCreate && isChatInFolder(hdrAfterCreate, targetPath);
-        if (!alreadyMovedAfterCreate && createdOk && attemptCount === 1) {
+        if (alreadyMovedAfterCreate) {
+          await markBkClaudeChatGrouped(targetPath, true);
+        } else if (createdOk && attemptCount === 1) {
           const appendRes = await performMoveToGroup(targetPath, 2);
           return {
             success: !!(appendRes && appendRes.success),
@@ -2305,27 +2602,41 @@ async function ensureChatInAntigravityGroup(groupName = 'Antigravity', options =
       closeMenus();
       return { success: false, reason: 'submenu_options_exhausted' };
     } finally {
-      quarantineEvents.forEach(t => window.removeEventListener(t, swallowTrustedMouse, true));
+      disableQuarantine();
     }
   }
 
-  async function appendUngroupedTrackedBkChats(primaryPath, maxToAppend = 15) {
+  async function appendUngroupedTrackedBkChats(primaryPath, maxToAppend = 3) {
     let appendedCount = 0;
     try {
       const tracked = await loadTrackedBkClaudeChats();
       const extraPaths = Array.isArray(options.additionalChatPaths)
         ? options.additionalChatPaths.map(p => (p.startsWith('/chat/') ? p : `/chat/${parseClaudeChatId(p) || p}`))
         : [];
-      const allPaths = Array.from(new Set([...extraPaths, ...tracked.map(c => c?.path || (c?.id ? `/chat/${c.id}` : null)).filter(Boolean)]));
+      const candidates = [];
+      for (const p of extraPaths) {
+        if (p) candidates.push({ path: p, grouped: false });
+      }
+      for (const c of tracked) {
+        const p = c?.path || (c?.id ? `/chat/${c.id}` : null);
+        if (p) candidates.push({ path: p, grouped: Boolean(c.grouped) });
+      }
+      const seen = new Set();
       const hdr = findGroupHeader(groupName);
 
-      for (const p of allPaths) {
-        if (!p || p === primaryPath) continue;
-        if (appendedCount >= maxToAppend) break;
+      for (const item of candidates) {
+        const p = item.path;
+        if (!p || p === primaryPath || seen.has(p)) continue;
+        seen.add(p);
+        if (item.grouped && !options.reverifyGrouped) continue;
+        if (appendedCount >= maxToAppend || Date.now() >= startDeadline) break;
         const link = findSidebarChatLink(p);
         if (!link) continue;
-        if (hdr && isChatInFolder(hdr, p)) continue;
-        await sleep(220);
+        if (hdr && isChatInFolder(hdr, p)) {
+          await markBkClaudeChatGrouped(p, true);
+          continue;
+        }
+        await sleep(160);
         const mv = await performMoveToGroup(p, 2);
         if (mv && mv.success) appendedCount++;
       }
@@ -2333,8 +2644,15 @@ async function ensureChatInAntigravityGroup(groupName = 'Antigravity', options =
     return appendedCount;
   }
 
+  await ensureSidebarExpanded();
+
   // Check if chat is ALREADY inside the Antigravity group folder in DOM
   let headerEl = findGroupHeader(groupName);
+  if (!headerEl) {
+    await ensureSidebarGroupedByCustom();
+    headerEl = findGroupHeader(groupName);
+  }
+  await expandGroupFolderIfCollapsed(headerEl);
   log('findGroupHeader result:', headerEl ? {
     tag: headerEl.tagName,
     className: headerEl.className,
@@ -2343,14 +2661,17 @@ async function ensureChatInAntigravityGroup(groupName = 'Antigravity', options =
 
   if (headerEl && isChatInFolder(headerEl, currentPath)) {
     log(`Chat ${currentPath} is already inside group "${groupName}".`);
-    const appendedCount = await appendUngroupedTrackedBkChats(currentPath, options.appendAllTracked ? 15 : 5);
+    await markBkClaudeChatGrouped(currentPath, true);
+    const appendedCount = await appendUngroupedTrackedBkChats(currentPath, options.appendAllTracked ? 8 : 3);
     return { success: true, alreadyInGroup: true, appendedCount, trace };
   }
 
   const result = await performMoveToGroup(currentPath, 1);
   if (result.success) {
-    const maxExtra = (createdFreshGroup || options.appendAllTracked) ? 15 : 5;
-    const appendedCount = await appendUngroupedTrackedBkChats(currentPath, maxExtra);
+    const maxExtra = (createdFreshGroup || options.appendAllTracked) ? 6 : 3;
+    const appendedCount = Date.now() < startDeadline
+      ? await appendUngroupedTrackedBkChats(currentPath, maxExtra)
+      : 0;
     return { ...result, appendedCount, trace };
   }
 
@@ -2366,7 +2687,8 @@ async function ensureChatInAntigravityGroup(groupName = 'Antigravity', options =
 
     if (isChatInFolder(headerEl, currentPath)) {
       log(`Drag-and-drop succeeded! Chat confirmed inside "${groupName}".`);
-      const appendedCount = await appendUngroupedTrackedBkChats(currentPath, 5);
+      await markBkClaudeChatGrouped(currentPath, true);
+      const appendedCount = await appendUngroupedTrackedBkChats(currentPath, 3);
       return { success: true, method: 'drag_and_drop', appendedCount, trace };
     }
   }
@@ -2396,19 +2718,441 @@ function extractClaudeConversationTranscript() {
   };
 }
 
-if (typeof document !== 'undefined' && globalThis.__agHandoffUI) {
-  if (typeof globalThis.__agHandoffUI.ensureReverseHandoffWidgetMounted === 'function') {
-    globalThis.__agHandoffUI.ensureReverseHandoffWidgetMounted({
-      provider: 'claude',
-      extractTranscriptFn: extractClaudeConversationTranscript
+function getPersonalClaudeComposerText() {
+  try {
+    const ed = document.querySelector('div.ProseMirror[contenteditable="true"], fieldset div[contenteditable="true"], div[role="textbox"][contenteditable="true"], textarea');
+    if (!ed) return '';
+    return String(ed.innerText || ed.value || '').replace(/[\u200B-\u200D\uFEFF]/g, '').trim();
+  } catch {
+    return '';
+  }
+}
+
+async function fetchClaudeConversationFullData() {
+  try {
+    if (typeof fetch !== 'function') return null;
+    const href = (typeof window !== 'undefined' && window.location && window.location.href) || '';
+    const m = href.match(/\/chat\/([0-9a-f-]+)/i);
+    if (!m) return null;
+    const convId = m[1];
+    let orgId = detectedClaudeOrgId;
+    if (!orgId) {
+      const orgRes = await fetch('/api/organizations', { credentials: 'include' });
+      if (!orgRes || !orgRes.ok) return null;
+      const orgs = await orgRes.json();
+      if (!Array.isArray(orgs) || orgs.length === 0) return null;
+      const chatOrg = orgs.find(o => Array.isArray(o?.capabilities) && o.capabilities.includes('chat')) || orgs[0];
+      orgId = chatOrg?.uuid;
+      if (orgId) detectedClaudeOrgId = orgId;
+    }
+    if (!orgId) return null;
+
+    const convRes = await fetch(
+      `/api/organizations/${orgId}/chat_conversations/${convId}?tree=True&rendering_mode=messages&render_all_tools=true`,
+      { credentials: 'include' }
+    );
+    if (!convRes || !convRes.ok) return null;
+    const conv = await convRes.json();
+    const rawMsgs = Array.isArray(conv?.chat_messages) ? conv.chat_messages : [];
+    if (rawMsgs.length === 0) return null;
+
+    // Follow active conversation branch from current_leaf_message_uuid if tree metadata is present
+    let orderedMsgs = rawMsgs;
+    if (conv?.current_leaf_message_uuid) {
+      const byId = new Map(rawMsgs.filter(x => x && x.uuid).map(x => [x.uuid, x]));
+      if (byId.has(conv.current_leaf_message_uuid)) {
+        const branch = [];
+        const seen = new Set();
+        let cur = byId.get(conv.current_leaf_message_uuid);
+        while (cur && !seen.has(cur.uuid)) {
+          seen.add(cur.uuid);
+          branch.push(cur);
+          cur = cur.parent_message_uuid ? byId.get(cur.parent_message_uuid) : null;
+        }
+        if (branch.length > 0) orderedMsgs = branch.reverse();
+      }
+    }
+
+    const turns = [];
+    const artifacts = [];
+    const attachmentHints = [];
+
+    for (const msg of orderedMsgs) {
+      if (!msg) continue;
+      const role = msg.sender === 'human' ? 'user' : 'assistant';
+
+      for (const f of [...(msg.files || []), ...(msg.attachments || [])]) {
+        const fname = String(f?.file_name || f?.name || f?.title || '').trim();
+        if (fname && !attachmentHints.includes(fname)) attachmentHints.push(fname);
+      }
+
+      let msgText = '';
+      if (Array.isArray(msg.content) && msg.content.length > 0) {
+        const textParts = [];
+        for (const block of msg.content) {
+          if (!block) continue;
+          if (block.type === 'text' && typeof block.text === 'string' && block.text.trim()) {
+            textParts.push(block.text.trim());
+          } else if (block.type === 'tool_use' && /artifact/i.test(String(block.name || ''))) {
+            const inp = block.input || {};
+            const artContent = inp.content || (inp.new_str ? `Update (${inp.command || 'patch'}):\n${inp.new_str}` : '');
+            if (artContent) {
+              artifacts.push({
+                id: String(inp.id || inp.identifier || ''),
+                title: String(inp.title || inp.id || 'Artifact'),
+                type: String(inp.type || inp.language || ''),
+                content: String(artContent)
+              });
+            }
+          }
+        }
+        msgText = textParts.join('\n\n');
+      }
+      if (!msgText && typeof msg.text === 'string') {
+        msgText = msg.text.trim();
+      }
+      if (msgText) {
+        turns.push({ role, text: msgText });
+      }
+    }
+
+    return {
+      title: String(conv?.name || '').trim(),
+      chatUrl: href,
+      turns,
+      artifacts,
+      attachmentHints
+    };
+  } catch {
+    return null;
+  }
+}
+
+let latestClaudeSnapshot = null;
+let lastPrecompileSignature = '';
+let precompileDebounceTimer = null;
+
+function schedulePersonalClaudePrecompile(delayMs = 2200) {
+  if (typeof window === 'undefined' || !window.location || !/\/chat\/[0-9a-f-]+/i.test(window.location.href || '')) return;
+  if (typeof chrome === 'undefined' || !chrome.runtime?.sendMessage) return;
+  if (precompileDebounceTimer) clearTimeout(precompileDebounceTimer);
+  precompileDebounceTimer = setTimeout(async () => {
+    precompileDebounceTimer = null;
+    try {
+      const tabCheck = await new Promise((resolve) => {
+        try {
+          chrome.runtime.sendMessage({ type: 'CHECK_IS_WORKER_TAB' }, (r) => {
+            void chrome.runtime.lastError;
+            resolve(r || {});
+          });
+        } catch { resolve({}); }
+      });
+      if (tabCheck?.isWorkerTab) return;
+      if (document.querySelector('button[aria-label*="Stop" i], button[data-testid*="stop" i]')) return;
+
+      const convData = await extractClaudeConversationData({ refreshCache: true });
+      if (!convData || (convData.turns.length < 2 && convData.artifacts.length === 0)) return;
+      const sig = `${convData.chatUrl}::${convData.turns.length}::${convData.artifacts.length}`;
+      if (sig === lastPrecompileSignature) return;
+      lastPrecompileSignature = sig;
+      chrome.runtime.sendMessage({ type: 'PRECOMPILE_PERSONAL_CLAUDE', conversation: convData }, () => {
+        void chrome.runtime.lastError;
+      });
+    } catch {}
+  }, delayMs);
+}
+
+function buildLocalEmergencyResumePayload(convData) {
+  const recent = (convData.turns || []).slice(-6);
+  const body = [];
+  if (convData.title) body.push(`Session: ${convData.title}`);
+  if (recent.length > 0) {
+    body.push('Context:', ...recent.map((t, i) => `[T${i + 1} ${t.role === 'user' ? 'User' : 'Claude'}] ${t.text}`));
+  }
+  for (const a of convData.artifacts || []) {
+    body.push(`--- ${a.title} ---\n${a.content}`);
+  }
+  const summary = body.join('\n\n');
+  const tail = convData.pendingPrompt
+    ? `Continue seamlessly and answer this pending request:\n\n${convData.pendingPrompt}`
+    : 'Confirm in 1 short line that you are caught up and ready.';
+  const full = `${summary}\n\n${tail}`.trim();
+  const useAttach = full.length > 6000;
+  return {
+    ok: true,
+    useAttachment: useAttach,
+    attachmentText: useAttach ? summary : '',
+    attachmentFilename: 'claude-context-brief.md',
+    inlineMessage: useAttach ? `Read the attached claude-context-brief.md first.\n\n${tail}` : full,
+    resumePrompt: full
+  };
+}
+
+async function extractClaudeConversationData(opts = {}) {
+  const draft = getPersonalClaudeComposerText();
+  const href = (typeof window !== 'undefined' && window.location && window.location.href) || '';
+  const domMsgsCount = typeof getAssistantMessages === 'function' ? getAssistantMessages().length : 0;
+
+  // Reuse warm snapshot immediately (<1ms) when URL & DOM count match on instant click
+  if (!opts.refreshCache && latestClaudeSnapshot && latestClaudeSnapshot.chatUrl === href && latestClaudeSnapshot.domMsgsCount === domMsgsCount && latestClaudeSnapshot.turns.length > 0) {
+    const baseTurns = [...latestClaudeSnapshot.turns];
+    let pendingPrompt = draft;
+    if (latestClaudeSnapshot.rawTailUser) {
+      pendingPrompt = !pendingPrompt ? latestClaudeSnapshot.rawTailUser : (pendingPrompt === latestClaudeSnapshot.rawTailUser ? pendingPrompt : `${latestClaudeSnapshot.rawTailUser}\n\n${pendingPrompt}`);
+    }
+    return { ...latestClaudeSnapshot.payload, turns: baseTurns, pendingPrompt };
+  }
+
+  const apiPromise = fetchClaudeConversationFullData();
+  const apiData = opts.fastTimeoutMs
+    ? await Promise.race([apiPromise, sleep(opts.fastTimeoutMs).then(() => null)])
+    : await apiPromise;
+  const domFallback = (!apiData || !apiData.turns || apiData.turns.length === 0)
+    ? extractClaudeConversationTranscript()
+    : null;
+
+  const baseTurns = (apiData && apiData.turns && apiData.turns.length > 0)
+    ? [...apiData.turns]
+    : [...(domFallback?.transcript || [])];
+
+  let pendingPrompt = draft;
+  let rawTailUser = '';
+  if (baseTurns.length > 0 && baseTurns[baseTurns.length - 1].role === 'user') {
+    rawTailUser = baseTurns[baseTurns.length - 1].text;
+    baseTurns.pop();
+    if (!pendingPrompt) {
+      pendingPrompt = rawTailUser;
+    } else if (pendingPrompt !== rawTailUser) {
+      pendingPrompt = `${rawTailUser}\n\n${pendingPrompt}`;
+    }
+  }
+
+  const payload = {
+    provider: 'claude',
+    title: apiData?.title || (typeof document !== 'undefined' ? document.title.replace(/\s*[-|]\s*Claude$/i, '').trim() : ''),
+    chatUrl: apiData?.chatUrl || domFallback?.chatUrl || href,
+    turns: baseTurns,
+    artifacts: apiData?.artifacts || [],
+    attachmentHints: apiData?.attachmentHints || [],
+    pendingPrompt
+  };
+  latestClaudeSnapshot = { chatUrl: href, domMsgsCount, rawTailUser, turns: [...baseTurns], payload };
+  return payload;
+}
+
+async function triggerPersonalClaudeAccountContinuation(onProgress) {
+  const sendBg = (msg) => new Promise((resolve) => {
+    try {
+      chrome.runtime.sendMessage(msg, (resp) => {
+        void (chrome.runtime && chrome.runtime.lastError);
+        resolve(resp || {});
+      });
+    } catch (err) {
+      resolve({ ok: false, error: err.message });
+    }
+  });
+
+  onProgress?.('Preparing context...');
+  const convData = await extractClaudeConversationData({ fastTimeoutMs: 2500 });
+  remoteTraceClaude(`Account continuation extract: turns=${convData.turns?.length || 0}, artifacts=${convData.artifacts?.length || 0}, pending=${Boolean(convData.pendingPrompt)}`);
+  if ((!convData.turns || convData.turns.length === 0) && !convData.pendingPrompt && (!convData.artifacts || convData.artifacts.length === 0)) {
+    return { ok: false, error: 'Nothing to carry over yet. Start chatting in Claude first.' };
+  }
+
+  let compRes = await sendBg({
+    type: 'START_CLAUDE_ACCOUNT_CONTINUATION',
+    instant: true,
+    conversation: convData
+  });
+  if (!compRes || !compRes.ok || !compRes.inlineMessage) {
+    compRes = buildLocalEmergencyResumePayload(convData);
+  }
+
+  const baseResume = {
+    inlineMessage: compRes.inlineMessage,
+    attachmentText: compRes.attachmentText || '',
+    attachmentFilename: compRes.attachmentFilename || 'claude-context-brief.md',
+    useAttachment: Boolean(compRes.useAttachment),
+    autoSend: false,
+    switchedTo: '',
+    sourceUrl: convData.chatUrl || ''
+  };
+  await sendBg({ type: 'STAGE_PERSONAL_CLAUDE_RESUME', resume: baseResume });
+
+  onProgress?.('Switching account...');
+  const rot = await requestClaudeSwitchRotation('personal_chat_exhausted', 5000);
+  remoteTraceClaude(`ClaudeSwitch personal rotation: ${JSON.stringify(rot)}`);
+  if (!rot || !rot.ok || !rot.switched) {
+    await sendBg({ type: 'CONSUME_PERSONAL_CLAUDE_RESUME', clearOnly: true });
+    try {
+      if (navigator?.clipboard?.writeText && compRes.resumePrompt) {
+        await navigator.clipboard.writeText(compRes.resumePrompt);
+      }
+    } catch {}
+    return {
+      ok: false,
+      copiedFallback: Boolean(compRes.resumePrompt),
+      error: rot?.error || rot?.message || 'Could not switch Claude account via ClaudeSwitch.'
+    };
+  }
+
+  const switchedLabel = String(rot.label || rot.switchedTo || '').trim();
+  onProgress?.('Staging context...');
+  await sendBg({
+    type: 'STAGE_PERSONAL_CLAUDE_RESUME',
+    resume: { ...baseResume, switchedTo: switchedLabel }
+  });
+
+  if (typeof window !== 'undefined' && window.location) {
+    if (typeof window.location.replace === 'function') {
+      window.location.replace('https://claude.ai/new');
+    } else {
+      window.location.href = 'https://claude.ai/new';
+    }
+  }
+  return { ok: true, switchedTo: switchedLabel, source: compRes.source || 'local', stats: compRes.stats || null };
+}
+
+let _personalResumeInFlight = false;
+
+async function checkAndApplyPersonalClaudeResume() {
+  if (_personalResumeInFlight) return false;
+  _personalResumeInFlight = true;
+  try {
+    if (typeof chrome === 'undefined' || !chrome.runtime?.sendMessage) return false;
+    const sendBg = (msg) => new Promise((resolve) => {
+      try {
+        chrome.runtime.sendMessage(msg, (r) => {
+          void chrome.runtime.lastError;
+          resolve(r || {});
+        });
+      } catch { resolve({}); }
     });
+
+    const [tabCheck, consumed] = await Promise.all([
+      sendBg({ type: 'CHECK_IS_WORKER_TAB' }),
+      sendBg({ type: 'CONSUME_PERSONAL_CLAUDE_RESUME', peek: true })
+    ]);
+    if (tabCheck?.isWorkerTab) return false;
+    const resume = consumed?.resume;
+    if (!resume || !resume.inlineMessage) return false;
+
+    if (resume.sourceUrl && typeof window !== 'undefined' && window.location && window.location.href === resume.sourceUrl && !/\/new(?:$|\?)/i.test(window.location.href)) {
+      remoteTraceClaude('Still on source chat URL after switch; navigating to claude.ai/new to stage context...');
+      window.location.replace('https://claude.ai/new');
+      return false;
+    }
+
+    const editorSelectors = [
+      'div.ProseMirror[contenteditable="true"]',
+      'fieldset div[contenteditable="true"]',
+      'div[contenteditable="true"]',
+      'div[role="textbox"]',
+      'textarea'
+    ];
+    const initialEd = await waitForElement(editorSelectors, 15000, 40);
+    if (!initialEd) {
+      remoteTraceClaude('Personal resume failed: chat editor not found after 15s');
+      globalThis.__agHandoffUI?.showToast?.('Backup account opened, but chat box did not load in time.', true);
+      return false;
+    }
+
+    // Allow React / TipTap hydration on /new to settle so ProseMirror does not wipe injected content
+    await sleep(280);
+    const findLiveEditor = () => document.querySelector(editorSelectors.join(', ')) || initialEd;
+    let editor = findLiveEditor();
+
+    if (resume.useAttachment && resume.attachmentText) {
+      const attachRes = await sendBg({
+        type: 'EXECUTE_MAIN_WORLD_ATTACH',
+        mode: 'file',
+        preferFileInput: true,
+        text: resume.attachmentText,
+        filename: resume.attachmentFilename || 'claude-context-brief.md'
+      });
+      remoteTraceClaude(`Personal resume attach result: ${JSON.stringify(attachRes)}`);
+      await sleep(240);
+    }
+
+    const readEdLen = (ed) => String(ed?.innerText || ed?.value || ed?.textContent || '').replace(/[\u200B-\u200D\uFEFF]/g, '').trim().length;
+    const injectOnce = async () => {
+      editor = findLiveEditor();
+      const mainRes = await sendBg({
+        type: 'EXECUTE_MAIN_WORLD_ATTACH',
+        mode: 'inline_paste',
+        text: resume.inlineMessage
+      });
+      if (!mainRes?.ok || readEdLen(findLiveEditor()) < Math.min(12, resume.inlineMessage.length)) {
+        await injectTextIntoEditor(findLiveEditor(), resume.inlineMessage);
+      }
+      return mainRes;
+    };
+
+    const firstMainRes = await injectOnce();
+    await sleep(320);
+
+    editor = findLiveEditor();
+    if (readEdLen(editor) < Math.min(12, resume.inlineMessage.length)) {
+      await injectOnce();
+      await sleep(160);
+      editor = findLiveEditor();
+    }
+
+    const finalLen = readEdLen(editor);
+    remoteTraceClaude(`Personal resume staged len=${finalLen} (main=${JSON.stringify(firstMainRes)})`);
+    if (finalLen === 0) {
+      globalThis.__agHandoffUI?.showToast?.('Could not paste context into Claude input.', true);
+      return false;
+    }
+
+    await sendBg({ type: 'CONSUME_PERSONAL_CLAUDE_RESUME', clearOnly: true });
+    if (typeof editor.focus === 'function') {
+      try { editor.focus(); } catch {}
+    }
+
+    if (resume.autoSend === true) {
+      await clickSendButton(editor);
+      await sleep(60);
+
+      const remainingTxt = (editor.innerText || editor.value || '').replace(/[\u200B-\u200D\uFEFF]/g, '').trim();
+      if (remainingTxt.length > 0 && !document.querySelector('button[aria-label*="Stop" i], button[data-testid*="stop" i]')) {
+        await sendBg({ type: 'EXECUTE_MAIN_WORLD_ATTACH', mode: 'click_send' });
+      }
+
+      globalThis.__agHandoffUI?.showToast?.(
+        `Resumed cleanly in ${resume.switchedTo || 'backup account'}!`
+      );
+    } else {
+      globalThis.__agHandoffUI?.showToast?.(
+        `Context ready in ${resume.switchedTo || 'backup account'} — press Enter to send.`
+      );
+    }
+    return true;
+  } catch (err) {
+    remoteTraceClaude(`Personal resume error: ${err?.message || err}`);
+    return false;
+  } finally {
+    _personalResumeInFlight = false;
+  }
+}
+
+if (typeof document !== 'undefined' && globalThis.__agHandoffUI) {
+  const continuityOpts = {
+    provider: 'claude',
+    extractTranscriptFn: extractClaudeConversationTranscript,
+    onContinueInNextAccount: triggerPersonalClaudeAccountContinuation,
+    detectLimitFn: detectClaudeRateOrLengthError
+  };
+  if (typeof globalThis.__agHandoffUI.ensureReverseHandoffWidgetMounted === 'function') {
+    globalThis.__agHandoffUI.ensureReverseHandoffWidgetMounted(continuityOpts);
   } else if (document.body && typeof document.body.appendChild === 'function') {
     setTimeout(() => {
-      globalThis.__agHandoffUI.mountReverseHandoffWidget({
-        provider: 'claude',
-        extractTranscriptFn: extractClaudeConversationTranscript
-      });
+      globalThis.__agHandoffUI.mountReverseHandoffWidget(continuityOpts);
     }, 800);
+  }
+  void checkAndApplyPersonalClaudeResume();
+  if (typeof setTimeout === 'function' && typeof window !== 'undefined' && /\/new(?:$|\?)/i.test(window.location?.href || '')) {
+    setTimeout(() => { void checkAndApplyPersonalClaudeResume(); }, 1800);
   }
 }
 

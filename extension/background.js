@@ -152,6 +152,43 @@ async function safeFetchJson(url, options = {}) {
   }
 }
 
+async function fetchDaemonJson(apiPath, options = {}, timeoutMs = 15000) {
+  const bases = [BRAIN_API_BASE, 'http://localhost:4100'];
+  let lastNetworkErr = null;
+  for (const base of bases) {
+    const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+    const timer = ctrl && typeof setTimeout === 'function' ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
+    try {
+      const res = await fetch(`${base}${apiPath}`, { ...options, ...(ctrl ? { signal: ctrl.signal } : {}) });
+      if (timer) clearTimeout(timer);
+      if (!res) continue;
+      let parsed = null;
+      let rawText = '';
+      if (typeof res.text === 'function') {
+        rawText = await res.text();
+        try { parsed = rawText ? JSON.parse(rawText) : null; } catch {}
+      } else if (typeof res.json === 'function') {
+        try { parsed = await res.json(); } catch {}
+      }
+      if (!res.ok) {
+        return {
+          ok: false,
+          status: res.status,
+          error: (parsed && (parsed.error || parsed.message)) || rawText.slice(0, 200) || `Daemon HTTP ${res.status}`
+        };
+      }
+      return parsed || { ok: false, error: 'Daemon returned empty JSON body' };
+    } catch (err) {
+      if (timer) clearTimeout(timer);
+      lastNetworkErr = err;
+    }
+  }
+  const msg = lastNetworkErr?.name === 'AbortError'
+    ? 'Daemon request timed out on port 4100'
+    : `Daemon unreachable on port 4100 (${lastNetworkErr?.message || 'network error'})`;
+  return { ok: false, error: msg };
+}
+
 async function sendTrustedInputViaDebugger(tabId, opts = {}) {
   if (!chrome.debugger || typeof chrome.debugger.attach !== 'function') {
     return { ok: false, error: 'debugger_api_unavailable' };
@@ -504,6 +541,9 @@ chrome.runtime.onInstalled.addListener(() => {
   void syncLiveQuotaTelemetry();
   void reinjectOpenTabs();
 });
+if (typeof setTimeout === 'function' && typeof chrome !== 'undefined' && chrome.tabs && typeof chrome.tabs.query === 'function') {
+  setTimeout(() => { void reinjectOpenTabs(); }, 1200);
+}
 
 // =========================================================================
 // Real-Time WebSocket Push Channel (Sub-Millisecond Transit & Keep-Alive)
@@ -553,6 +593,25 @@ function connectWebSocket() {
               void handleConsultation(msg.consultation);
             }
           }
+        }
+
+        // Draft-only injection into an already-open personal provider tab (never creates a new chat or submits)
+        if (msg.type === 'inject_draft' && msg.requestId) {
+          void (async () => {
+            const res = await injectDraftIntoPersonalTab({
+              provider: msg.provider || 'gemini',
+              text: String(msg.text || '')
+            }).catch((err) => ({ ok: false, error: err?.message || String(err), sent: false }));
+            const reply = { type: 'draft_result', requestId: msg.requestId, sent: false, ...res };
+            if (ws && ws.readyState === WebSocket.OPEN) {
+              try { ws.send(JSON.stringify(reply)); } catch {}
+            }
+            fetch(`${BRAIN_API_BASE}/api/draft-result`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(reply)
+            }).catch(() => {});
+          })();
         }
       } catch (err) {
         console.warn('[AI Brain Bridge] WS message parse error:', err);
@@ -1170,6 +1229,91 @@ async function getOrOpenProviderTab(provider = 'claude', forceNew = true, target
   return newTab;
 }
 
+/**
+ * Injects draft prompt text into a user-opened personal provider tab WITHOUT opening a new chat,
+ * navigating away, stealing window focus, or submitting/pressing Enter.
+ */
+async function injectDraftIntoPersonalTab({ provider = 'gemini', text = '' } = {}) {
+  const norm = normalizeProvider(provider);
+  const cfg = PROVIDER_CONFIG[norm] || PROVIDER_CONFIG.gemini;
+  if (!text) return { ok: false, error: 'empty_text', sent: false };
+  if (!chrome.tabs || typeof chrome.tabs.query !== 'function') {
+    return { ok: false, error: 'tabs_api_unavailable', sent: false };
+  }
+
+  let tabs = [];
+  try {
+    tabs = await withTimeout(chrome.tabs.query({ url: cfg.urlMatch }), 4000, 'tabs.query(draft)') || [];
+  } catch (e) {
+    return { ok: false, error: e?.message || 'tabs_query_failed', sent: false };
+  }
+
+  const ownedId = workerTabIds[norm];
+  const candidates = tabs.filter(t => (
+    t &&
+    t.id != null &&
+    !t.discarded &&
+    !t.incognito &&
+    t.id !== ownedId &&
+    (workerWindowId == null || t.windowId !== workerWindowId)
+  ));
+
+  if (candidates.length === 0) {
+    return {
+      ok: false,
+      error: 'no_personal_open_tab',
+      reason: `No open personal ${norm} tab found (refusing to open a new chat).`,
+      sent: false
+    };
+  }
+
+  let focusedWinId = null;
+  if (chrome.windows && typeof chrome.windows.getLastFocused === 'function') {
+    try {
+      const fw = await withTimeout(chrome.windows.getLastFocused({ populate: false }), 1500, 'windows.getLastFocused');
+      if (fw && fw.id != null && fw.id !== workerWindowId) focusedWinId = fw.id;
+    } catch {}
+  }
+
+  const scoreTab = (t) => {
+    let score = 0;
+    if (focusedWinId != null && t.windowId === focusedWinId) score += 1000;
+    if (t.active) score += 400;
+    if (t.url && !cfg.isNewUrl(t.url)) score += 200; // Prefer an opened conversation (/app/<id>)
+    return score;
+  };
+  candidates.sort((a, b) => (scoreTab(b) - scoreTab(a)) || ((b.lastAccessed || 0) - (a.lastAccessed || 0)) || (b.id - a.id));
+  const targetTab = candidates[0];
+
+  let ping = await sendTabMessageSafe(targetTab.id, { type: 'PING' }, 700);
+  if (!ping || !ping.alive) {
+    if (chrome.scripting && typeof chrome.scripting.executeScript === 'function') {
+      try {
+        await chrome.scripting.executeScript({ target: { tabId: targetTab.id }, files: ['handoff-ui.js'] });
+      } catch {}
+      try {
+        await chrome.scripting.executeScript({ target: { tabId: targetTab.id }, files: [cfg.scriptFile] });
+      } catch {}
+      ping = await sendTabMessageSafe(targetTab.id, { type: 'PING' }, 1200);
+    }
+  }
+
+  if (!ping || !ping.alive) {
+    return { ok: false, error: 'tab_content_script_unreachable', tabId: targetTab.id, url: targetTab.url || '', sent: false };
+  }
+
+  const resp = await sendTabMessageSafe(targetTab.id, { type: 'INJECT_DRAFT', text }, 6000);
+  return {
+    ok: Boolean(resp && resp.ok),
+    sent: false,
+    tabId: targetTab.id,
+    url: (resp && resp.url) || targetTab.url || '',
+    title: targetTab.title || '',
+    injectedChars: resp?.injectedChars || 0,
+    error: (resp && !resp.ok && (resp.error || 'inject_failed')) || undefined
+  };
+}
+
 function waitForTabComplete(tabId, timeoutMs = 15000) {
   return new Promise((resolve) => {
     let resolved = false;
@@ -1312,18 +1456,97 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     const isWorkerTab = Boolean(isTrackedWorker && inWorkerWindow);
     sendResponse({ ok: true, isWorkerTab });
   } else if (msg.type === 'FETCH_PROJECTS_LIST') {
-    safeFetchJson(`${BRAIN_API_BASE}/api/projects`)
-      .then(res => sendResponse(res || { ok: false, projects: [] }))
+    fetchDaemonJson('/api/projects')
+      .then(res => sendResponse(res?.ok ? res : { ok: false, projects: [], error: res?.error || 'Could not load projects' }))
       .catch(err => sendResponse({ ok: false, projects: [], error: err.message }));
     return true;
   } else if (msg.type === 'SUBMIT_REVERSE_HANDOFF') {
-    safeFetchJson(`${BRAIN_API_BASE}/api/handoff`, {
+    fetchDaemonJson('/api/handoff', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(msg.payload || {})
     })
-      .then(res => sendResponse(res || { ok: false, error: 'Empty daemon response' }))
+      .then(res => sendResponse(res || { ok: false, error: 'Daemon unreachable on port 4100' }))
       .catch(err => sendResponse({ ok: false, error: err.message }));
+    return true;
+  } else if (msg.type === 'PRECOMPILE_PERSONAL_CLAUDE') {
+    (async () => {
+      try {
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), 180000);
+        await fetch(`${BRAIN_API_BASE}/api/claude-precompile`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(msg.conversation || {}),
+          signal: ctrl.signal
+        }).finally(() => clearTimeout(timer));
+        sendResponse({ ok: true });
+      } catch {
+        sendResponse({ ok: false });
+      }
+    })();
+    return true;
+  } else if (msg.type === 'START_CLAUDE_ACCOUNT_CONTINUATION') {
+    (async () => {
+      try {
+        const isInstant = msg.instant !== false;
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), isInstant ? 3500 : 180000);
+        const res = await fetch(`${BRAIN_API_BASE}/api/claude-continue`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ ...(msg.conversation || {}), instant: isInstant }),
+          signal: ctrl.signal
+        }).finally(() => clearTimeout(timer));
+        const parsed = await res.json().catch(() => null);
+        if (!res.ok || !parsed?.ok) {
+          sendResponse({ ok: false, error: parsed?.error || `HTTP ${res.status}` });
+          return;
+        }
+        sendResponse(parsed);
+      } catch (err) {
+        sendResponse({ ok: false, error: err?.name === 'AbortError' ? 'Timed out preparing brief' : (err?.message || 'Daemon offline on 127.0.0.1:4100') });
+      }
+    })();
+    return true;
+  } else if (msg.type === 'STAGE_PERSONAL_CLAUDE_RESUME' && sender?.tab?.id != null) {
+    const tabKey = String(sender.tab.id);
+    chrome.storage.local.get(['personalClaudeResumes'], (stored) => {
+      const map = (stored && stored.personalClaudeResumes && typeof stored.personalClaudeResumes === 'object')
+        ? stored.personalClaudeResumes
+        : {};
+      map[tabKey] = { ...(msg.resume || {}), createdAt: Date.now() };
+      chrome.storage.local.set({ personalClaudeResumes: map }, () => {
+        sendResponse({ ok: true });
+      });
+    });
+    return true;
+  } else if (msg.type === 'CONSUME_PERSONAL_CLAUDE_RESUME' && sender?.tab?.id != null) {
+    const tabKey = String(sender.tab.id);
+    chrome.storage.local.get(['personalClaudeResumes'], (stored) => {
+      const map = (stored && stored.personalClaudeResumes && typeof stored.personalClaudeResumes === 'object')
+        ? { ...stored.personalClaudeResumes }
+        : {};
+      const entry = map[tabKey] || null;
+      const fresh = entry && (Date.now() - Number(entry.createdAt || 0) <= 180000) ? entry : null;
+      if (msg.peek === true && fresh) {
+        sendResponse({ ok: true, resume: fresh });
+        return;
+      }
+      if (msg.clearOnly === true) {
+        if (Object.prototype.hasOwnProperty.call(map, tabKey)) {
+          delete map[tabKey];
+          chrome.storage.local.set({ personalClaudeResumes: map }, () => sendResponse({ ok: true }));
+        } else {
+          sendResponse({ ok: true });
+        }
+        return;
+      }
+      delete map[tabKey];
+      chrome.storage.local.set({ personalClaudeResumes: map }, () => {
+        sendResponse({ ok: true, resume: fresh });
+      });
+    });
     return true;
   } else if (msg.type === 'FOCUS_WORKER_WINDOW') {
     if (workerWindowId != null && chrome.windows?.update) {
@@ -1399,8 +1622,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     chrome.scripting.executeScript({
       target: { tabId: sender.tab.id },
       world: 'MAIN',
-      args: [msg.text, msg.filename || 'brain-context.txt', msg.mode || 'file'],
-      func: (payloadText, fileName, pasteMode) => {
+      args: [msg.text, msg.filename || 'brain-context.txt', msg.mode || 'file', Boolean(msg.preferFileInput)],
+      func: (payloadText, fileName, pasteMode, preferFileInput) => {
         try {
           const dt = new DataTransfer();
           const ed = document.querySelector('div.ProseMirror[contenteditable="true"], rich-textarea .ql-editor, .ql-editor[contenteditable="true"], [contenteditable="true"][role="textbox"], div[contenteditable="true"]');
@@ -1476,8 +1699,41 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             const cleanPayload = String(payloadText || '').replace(/[\u200B-\u200D\uFEFF]/g, '');
             if (ed) {
               ed.focus();
-              while (ed.firstChild) ed.removeChild(ed.firstChild);
-              if (cleanPayload.length > 2000) {
+              try {
+                const sel = window.getSelection();
+                const range = document.createRange();
+                range.selectNodeContents(ed);
+                sel.removeAllRanges();
+                sel.addRange(range);
+              } catch {}
+
+              let pasted = false;
+              try {
+                dt.setData('text/plain', cleanPayload);
+                ed.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+                const afterPasteLen = (ed.innerText || '').replace(/[\u200B-\u200D\uFEFF]/g, '').trim().length;
+                if (afterPasteLen >= Math.min(cleanPayload.length, 16)) {
+                  pasted = true;
+                }
+              } catch {}
+
+              if (!pasted) {
+                try {
+                  const sel = window.getSelection();
+                  const range = document.createRange();
+                  range.selectNodeContents(ed);
+                  sel.removeAllRanges();
+                  sel.addRange(range);
+                  document.execCommand('insertText', false, cleanPayload);
+                  const afterExecLen = (ed.innerText || '').replace(/[\u200B-\u200D\uFEFF]/g, '').trim().length;
+                  if (afterExecLen >= Math.min(cleanPayload.length, 16)) {
+                    pasted = true;
+                  }
+                } catch {}
+              }
+
+              if (!pasted) {
+                while (ed.firstChild) ed.removeChild(ed.firstChild);
                 const frag = document.createDocumentFragment();
                 const lines = cleanPayload.split(/\r?\n/);
                 for (const line of lines) {
@@ -1498,16 +1754,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
                   document.execCommand('insertText', false, ' ');
                   document.execCommand('delete', false, null);
                 } catch {}
-                ed.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertFromPaste', data: cleanPayload.slice(-32) }));
-                ed.dispatchEvent(new Event('change', { bubbles: true }));
-                return { ok: true, method: 'inline_fragment', edLen: (ed.innerText || '').replace(/[\u200B-\u200D\uFEFF]/g, '').trim().length };
               }
-              dt.setData('text/plain', cleanPayload);
-              ed.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
-              const afterLen = (ed.innerText || '').replace(/[\u200B-\u200D\uFEFF]/g, '').trim().length;
-              if (afterLen < Math.min(cleanPayload.length, 16)) {
-                try { document.execCommand('insertText', false, cleanPayload); } catch {}
-              }
+
               try {
                 const walker = document.createTreeWalker(ed, NodeFilter.SHOW_TEXT);
                 let tn;
@@ -1520,17 +1768,27 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
               } catch {}
               ed.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertFromPaste', data: cleanPayload.slice(-32) }));
               ed.dispatchEvent(new Event('change', { bubbles: true }));
-              return { ok: true, method: 'inline_paste', edLen: (ed.innerText || '').replace(/[\u200B-\u200D\uFEFF]/g, '').trim().length };
+              return {
+                ok: true,
+                method: pasted ? 'inline_paste' : 'inline_fragment',
+                edLen: (ed.innerText || '').replace(/[\u200B-\u200D\uFEFF]/g, '').trim().length
+              };
             }
             return { ok: false, error: 'no_editor' };
           }
           dt.items.add(new File([payloadText], fileName, { type: 'text/plain' }));
+          const fileInput = document.querySelector('input[type="file"]:not([disabled])');
+          if (preferFileInput && fileInput) {
+            fileInput.files = dt.files;
+            fileInput.dispatchEvent(new Event('change', { bubbles: true }));
+            fileInput.dispatchEvent(new Event('input', { bubbles: true }));
+            return { ok: true, method: 'file_input' };
+          }
           if (ed) {
             ed.focus();
             ed.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
             return { ok: true, method: 'paste' };
           }
-          const fileInput = document.querySelector('input[type="file"]');
           if (fileInput) {
             fileInput.files = dt.files;
             fileInput.dispatchEvent(new Event('change', { bubbles: true }));

@@ -1,6 +1,8 @@
 // Storage Layer Integration Tests
-import { unlinkSync, existsSync } from 'node:fs';
-import { initDatabase, getDatabase, closeDatabase, transaction, generateId, cleanupExpired } from '../src/storage/db.js';
+import { unlinkSync, existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { resolve, join } from 'node:path';
+import { initDatabase, getDatabase, closeDatabase, transaction, generateId, cleanupExpired, CANONICAL_DB_PATH } from '../src/storage/db.js';
 import { searchTasks, indexNote, searchNotes, clearNoteIndex, getIndexStats, recordFailureEpisode, retrieveRelevantEpisodes } from '../src/storage/fts.js';
 import { parseFrontmatter, serializeFrontmatter, extractHeadings } from '../src/storage/vault.js';
 
@@ -379,9 +381,38 @@ try {
   process.exit(1);
 }
 
+// Test 12: Canonical DB path ignores unrelated process.cwd() when dbPath omitted
+console.log('Test 12: Canonical DB resolution stays anchored away from unrelated cwd');
+try {
+  closeDatabase();
+  const prevCwd = process.cwd();
+  const prevEnvDb = process.env.AI_BRAIN_DB_PATH;
+  const altDir = mkdtempSync(join(tmpdir(), 'bk-alt-cwd-'));
+  const overrideDb = join(altDir, 'override_canonical.db');
+  try {
+    assert(CANONICAL_DB_PATH === resolve(prevCwd, 'operational_state.db'), `Expected canonical DB inside repo root, got ${CANONICAL_DB_PATH}`);
+    process.chdir(altDir);
+    process.env.AI_BRAIN_DB_PATH = overrideDb;
+    initDatabase();
+    assert(existsSync(overrideDb), 'No-arg initDatabase should honor AI_BRAIN_DB_PATH override cleanly');
+    assert(!existsSync(join(altDir, 'operational_state.db')), 'No-arg initDatabase must NEVER create operational_state.db inside arbitrary workspace cwd');
+    closeDatabase();
+  } finally {
+    process.chdir(prevCwd);
+    if (prevEnvDb === undefined) delete process.env.AI_BRAIN_DB_PATH;
+    else process.env.AI_BRAIN_DB_PATH = prevEnvDb;
+    rmSync(altDir, { recursive: true, force: true });
+  }
+  console.log('✅ PASS: Canonical DB path stays independent of workspace cwd\n');
+} catch (error) {
+  console.error('❌ FAIL:', error.message, '\n');
+  cleanup();
+  process.exit(1);
+}
+
 // Cleanup
 cleanup();
 
 console.log('═══════════════════════════════════════');
-console.log('✅ ALL STORAGE TESTS PASSED (11/11)');
+console.log('✅ ALL STORAGE TESTS PASSED (12/12)');
 console.log('═══════════════════════════════════════\n');

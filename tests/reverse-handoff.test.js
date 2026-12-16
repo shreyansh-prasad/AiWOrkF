@@ -66,6 +66,15 @@ test('Slice 1: Reverse Handoff Core, Anti-Wrong-Folder Guard & Q&A Builders', as
     const fileContent = fs.readFileSync(res.handoffFilePath, 'utf-8');
     assert.ok(fileContent.includes('real-time stock alert CLI tool'), 'Verbatim transcript preserved on disk');
     assert.ok(res.triggerPrompt.includes(res.handoffId));
+
+    const visibleContext = fs.readFileSync(path.join(res.targetWorkspace, 'CONTEXT.md'), 'utf-8');
+    assert.ok(visibleContext.includes('real-time stock alert CLI tool'), 'Must write visible root CONTEXT.md immediately');
+    assert.ok(visibleContext.includes(res.handoffId), 'CONTEXT.md must reference handoff ID');
+    const handoffMd = fs.readFileSync(path.join(res.targetWorkspace, '.agent-state', 'HANDOFF.md'), 'utf-8');
+    assert.ok(!handoffMd.includes('Establish clean, standardized repository governance'), 'Must replace boilerplate HANDOFF.md immediately');
+    assert.ok(handoffMd.includes(res.handoffId), 'HANDOFF.md must cite active inbound handoff ID');
+    const goalsMd = fs.readFileSync(path.join(res.targetWorkspace, 'GOALS.md'), 'utf-8');
+    assert.ok(goalsMd.includes('real-time stock alert CLI tool'), 'New project GOALS.md must reflect captured intent right away');
   });
 
   await t.test('3. createInboundHandoff detects ephemeral Incognito/Temporary source URLs vs saved chats', () => {
@@ -84,6 +93,11 @@ test('Slice 1: Reverse Handoff Core, Anti-Wrong-Folder Guard & Q&A Builders', as
     const list = listInboundHandoffs({ workspaceRoot: existingAlpha });
     assert.strictEqual(list.length, 1);
     assert.strictEqual(list[0].id, tempHandoff.handoffId);
+
+    const existingHandoffDoc = fs.readFileSync(path.join(existingAlpha, '.agent-state', 'HANDOFF.md'), 'utf-8');
+    assert.ok(existingHandoffDoc.includes('Auth module completed.'), 'Must preserve custom ongoing HANDOFF.md history');
+    assert.ok(existingHandoffDoc.includes(tempHandoff.handoffId), 'Must append ongoing inbound handoff reference');
+    assert.ok(fs.readFileSync(path.join(existingAlpha, 'CONTEXT.md'), 'utf-8').includes('Replace REST with GraphQL'));
   });
 
   await t.test('4. assertWorkspaceMatch blocks execution if IDE opened wrong folder', () => {

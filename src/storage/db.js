@@ -6,6 +6,7 @@ import { dirname, join, resolve } from 'node:path';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
+export const CANONICAL_DB_PATH = resolve(__dirname, '..', '..', 'operational_state.db');
 
 let dbInstance = null;
 let dbInstancePath = null;
@@ -17,7 +18,9 @@ let dbInstancePath = null;
  */
 export function initDatabase(dbPath = null) {
   const hasExplicitPath = dbPath !== null && dbPath !== undefined;
-  const resolvedTarget = resolve(hasExplicitPath ? String(dbPath) : 'operational_state.db');
+  const resolvedTarget = hasExplicitPath
+    ? resolve(String(dbPath))
+    : (process.env.AI_BRAIN_DB_PATH ? resolve(process.env.AI_BRAIN_DB_PATH) : CANONICAL_DB_PATH);
 
   if (dbInstance) {
     if (!hasExplicitPath || dbInstancePath === resolvedTarget) {

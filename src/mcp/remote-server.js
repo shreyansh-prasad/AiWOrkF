@@ -15,6 +15,14 @@ import { getActiveThread, getRecentActiveThread, recordThreadTurn, retireThread,
 import { classifyProviderErrorText, computeRequestSignature, FailureCircuitBreaker } from '../core/circuit-breaker.js';
 import { formatProviderHealthAlert, isTurn1NegationResponse } from '../core/dialogue.js';
 import { discoverProjects, createInboundHandoff, listInboundHandoffs, DEFAULT_PROJECTS_ROOT } from '../core/reverse-handoff.js';
+import {
+  normalizeClaudeConversation,
+  buildGeminiContinuityPrompt,
+  buildClaudeResumePayload,
+  compileClaudeConversationFast,
+  mergePrecompiledWithDelta,
+  computeConversationFingerprint
+} from '../core/claude-continuity.js';
 import { WebSocketHub } from './ws-hub.js';
 
 let extensionNeedsReload = false;
@@ -56,6 +64,74 @@ export class RemoteMCPServer {
     // Three-layer circuit breaker + per-session serialization mutex
     this.circuitBreaker = config.circuitBreaker || new FailureCircuitBreaker(config.breakerOptions || {});
     this.sessionLocks = new Map();
+    this.pendingDraftResolvers = new Map();
+    this.compileContinuityWithGemini = config.compileContinuityWithGemini || null;
+    this.continuityCache = new Map();
+    this.precompileInFlight = new Map();
+  }
+
+  async compileWithGeminiForContinuity({ normalized, effort, authorization }) {
+    const geminiPrompt = buildGeminiContinuityPrompt(normalized);
+    const resolvedEffort = effort || (geminiPrompt.length > 24000 ? 'high' : 'medium');
+
+    let askJson = null;
+    if (typeof this.compileContinuityWithGemini === 'function') {
+      askJson = await this.compileContinuityWithGemini({
+        prompt: geminiPrompt,
+        effort: resolvedEffort,
+        conversation: normalized
+      });
+    } else {
+      const headers = { 'Content-Type': 'application/json' };
+      if (authorization) headers.Authorization = authorization;
+      const askRes = await fetch(`http://${this.host}:${this.port}/api/ask`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          provider: 'gemini',
+          question: geminiPrompt,
+          ephemeral: true,
+          persist: false,
+          forceNewChat: true,
+          noBridge: true,
+          allowVerbatim: true,
+          effort: resolvedEffort,
+          mode: 'analysis',
+          estimatedTokens: Math.ceil(geminiPrompt.length / 4)
+        })
+      });
+      askJson = await askRes.json().catch(() => null);
+    }
+
+    const compiledSummary = String(askJson?.responseText || '').trim();
+    if (!askJson?.success || !compiledSummary) {
+      return { ok: false, error: askJson?.error || 'Gemini could not compile the continuation summary.', inputChars: geminiPrompt.length, effort: resolvedEffort };
+    }
+    if (classifyProviderErrorText(compiledSummary).isError || isTurn1NegationResponse(compiledSummary)) {
+      return { ok: false, error: `Gemini returned an invalid summary: ${compiledSummary.slice(0, 140)}`, inputChars: geminiPrompt.length, effort: resolvedEffort };
+    }
+
+    const cacheKey = normalized.chatUrl || normalized.title;
+    if (cacheKey) {
+      this.continuityCache.set(cacheKey, {
+        compiledSummary,
+        throughTurnCount: normalized.turns.length,
+        fingerprint: computeConversationFingerprint(normalized),
+        updatedAt: Date.now()
+      });
+    }
+
+    return { ok: true, compiledSummary, inputChars: geminiPrompt.length, effort: resolvedEffort };
+  }
+
+  resolveDraftRequest(payload = {}) {
+    const reqId = payload?.requestId;
+    if (!reqId || !this.pendingDraftResolvers.has(reqId)) return false;
+    const entry = this.pendingDraftResolvers.get(reqId);
+    this.pendingDraftResolvers.delete(reqId);
+    clearTimeout(entry.timer);
+    entry.resolve(payload);
+    return true;
   }
 
   async acquireSessionLock(lockKey, timeoutMs = 120000) {
@@ -356,10 +432,11 @@ export class RemoteMCPServer {
       }
 
       if (req.method === 'POST') {
-        let body = '';
-        req.on('data', chunk => { body += chunk.toString(); });
+        const chunks = [];
+        req.on('data', chunk => { chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk))); });
         req.on('end', async () => {
           try {
+            const body = chunks.length > 0 ? Buffer.concat(chunks).toString('utf8') : '';
             const data = body ? JSON.parse(body) : {};
 
             if (urlPath === '/api/log') {
@@ -368,6 +445,36 @@ export class RemoteMCPServer {
                 if (recentExtensionTraces.length > 100) recentExtensionTraces.shift();
               }
               sendJson(200, { ok: true });
+              return;
+            }
+
+            if (urlPath === '/api/draft-result') {
+              this.resolveDraftRequest(data);
+              sendJson(200, { ok: true });
+              return;
+            }
+
+            if (urlPath === '/api/inject-draft') {
+              const { provider = 'gemini', text, timeoutMs = 10000 } = data || {};
+              if (typeof text !== 'string' || text.length === 0) {
+                sendJson(400, { ok: false, error: 'text is required' });
+                return;
+              }
+              if (!this.wsHub || this.wsHub.clients.size === 0) {
+                sendJson(503, { ok: false, error: 'Chrome extension not connected on WebSocket' });
+                return;
+              }
+              const requestId = `draft_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+              const waitMs = Math.max(1500, Math.min(30000, Number(timeoutMs) || 10000));
+              const result = await new Promise((resolve) => {
+                const timer = setTimeout(() => {
+                  this.pendingDraftResolvers.delete(requestId);
+                  resolve({ ok: false, error: 'draft_inject_timeout', sent: false });
+                }, waitMs);
+                this.pendingDraftResolvers.set(requestId, { resolve, timer });
+                this.wsHub.broadcast({ type: 'inject_draft', requestId, provider, text });
+              });
+              sendJson(result && result.ok ? 200 : 422, result || { ok: false, error: 'unknown_draft_error' });
               return;
             }
 
@@ -1268,11 +1375,110 @@ export class RemoteMCPServer {
             }
 
             if (urlPath === '/api/handoff') {
-              const result = createInboundHandoff({
-                ...data,
-                projectsRoot: data.projectsRoot || this.projectsRoot
+              try {
+                const result = createInboundHandoff({
+                  ...data,
+                  projectsRoot: data.projectsRoot || this.projectsRoot || DEFAULT_PROJECTS_ROOT
+                });
+                sendJson(200, result);
+              } catch (handoffErr) {
+                console.error('[API /api/handoff error]', handoffErr?.message || handoffErr);
+                sendJson(400, { ok: false, error: handoffErr?.message || 'Handoff failed' });
+              }
+              return;
+            }
+
+            if (urlPath === '/api/claude-precompile') {
+              const normalized = normalizeClaudeConversation(data || {});
+              if (normalized.turns.length === 0 && normalized.artifacts.length === 0) {
+                sendJson(200, { ok: false, skipped: true, reason: 'empty_conversation' });
+                return;
+              }
+              const cacheKey = normalized.chatUrl || normalized.title;
+              const fingerprint = computeConversationFingerprint(normalized);
+              const existing = cacheKey ? this.continuityCache.get(cacheKey) : null;
+              if (existing && existing.fingerprint === fingerprint) {
+                sendJson(200, { ok: true, cached: true, alreadyFresh: true, throughTurnCount: existing.throughTurnCount });
+                return;
+              }
+              const inflight = cacheKey ? this.precompileInFlight.get(cacheKey) : null;
+              if (inflight && inflight.fingerprint === fingerprint) {
+                const outcome = await inflight.promise;
+                sendJson(outcome.ok ? 200 : 502, outcome);
+                return;
+              }
+              const jobPromise = this.compileWithGeminiForContinuity({
+                normalized,
+                effort: data?.effort || 'low',
+                authorization: req.headers?.authorization
+              }).finally(() => {
+                const cur = cacheKey ? this.precompileInFlight.get(cacheKey) : null;
+                if (cur && cur.fingerprint === fingerprint) this.precompileInFlight.delete(cacheKey);
               });
-              sendJson(200, result);
+              if (cacheKey) this.precompileInFlight.set(cacheKey, { fingerprint, promise: jobPromise });
+              const outcome = await jobPromise;
+              sendJson(outcome.ok ? 200 : 502, { ok: outcome.ok, throughTurnCount: normalized.turns.length, error: outcome.error });
+              return;
+            }
+
+            if (urlPath === '/api/claude-continue') {
+              const normalized = normalizeClaudeConversation(data || {});
+              const instant = Boolean(data?.instant);
+              const cacheKey = normalized.chatUrl || normalized.title;
+              const fingerprint = computeConversationFingerprint(normalized);
+              const cached = cacheKey ? this.continuityCache.get(cacheKey) : null;
+
+              let compiledSummary = '';
+              let source = 'gemini_live';
+              let inputChars = 0;
+              let resolvedEffort = data?.effort || 'medium';
+
+              if (cached && cached.fingerprint === fingerprint) {
+                compiledSummary = cached.compiledSummary;
+                source = 'cache';
+              } else if (instant) {
+                if (cached && cached.throughTurnCount > 0 && cached.throughTurnCount <= normalized.turns.length) {
+                  compiledSummary = mergePrecompiledWithDelta({ cachedEntry: cached, conversation: normalized });
+                  source = 'cache+delta';
+                } else {
+                  compiledSummary = compileClaudeConversationFast(normalized);
+                  source = 'instant_local';
+                }
+              } else {
+                const outcome = await this.compileWithGeminiForContinuity({
+                  normalized,
+                  effort: data?.effort,
+                  authorization: req.headers?.authorization
+                });
+                inputChars = outcome.inputChars;
+                resolvedEffort = outcome.effort;
+                if (!outcome.ok) {
+                  sendJson(502, { ok: false, error: outcome.error });
+                  return;
+                }
+                compiledSummary = outcome.compiledSummary;
+              }
+
+              const resumePayload = buildClaudeResumePayload({
+                compiledSummary,
+                title: normalized.title,
+                chatUrl: normalized.chatUrl,
+                pendingPrompt: normalized.pendingPrompt,
+                attachmentHints: normalized.attachmentHints
+              });
+
+              sendJson(200, {
+                ok: true,
+                source,
+                ...resumePayload,
+                stats: {
+                  turns: normalized.turns.length,
+                  artifacts: normalized.artifacts.length,
+                  inputChars,
+                  summaryChars: compiledSummary.length,
+                  effort: resolvedEffort
+                }
+              });
               return;
             }
 
@@ -1435,6 +1641,11 @@ export class RemoteMCPServer {
         
         RemoteMCPServer.activeServer = this;
         this.wsHub.startHeartbeat(20000); // 20s heartbeat resets Chrome 116+ SW 30s idle timer
+        this.wsHub.onMessage((data) => {
+          if (data && data.type === 'draft_result' && data.requestId) {
+            this.resolveDraftRequest(data);
+          }
+        });
 
         // Subscribe to newly created consultations for 0ms WebSocket push
         this.unsubscribeConsultation = onConsultationCreated((consultation) => {

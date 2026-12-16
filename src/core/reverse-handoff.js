@@ -123,6 +123,122 @@ function buildTranscriptMarkdown(handoffId, { provider, chatUrl, isNewProject, i
 }
 
 /**
+ * Writes immediately-visible workspace entrypoints (CONTEXT.md, .agent-state/HANDOFF.md,
+ * and GOALS.md when uncustomized) so opening the target folder shows all transferred data right away.
+ */
+export function syncWorkspaceVisibleHandoffDocs({
+  handoffId,
+  provider = 'claude',
+  chatUrl = '',
+  isNewProject = false,
+  isEphemeralSource = false,
+  projectName = '',
+  targetWorkspace = '',
+  summary = '',
+  transcript = []
+} = {}) {
+  const resolvedWorkspace = path.resolve(targetWorkspace);
+  const relHandoffFile = `.agent-state/handoffs/${handoffId}.md`;
+  const sourceLabel = provider === 'gemini' ? 'Gemini Neon' : 'Claude Web';
+  const cleanTranscript = Array.isArray(transcript) ? transcript : [];
+  const firstUserTurn = cleanTranscript.find(t => t.role === 'user')?.text || cleanTranscript[0]?.text || summary || '';
+  const today = new Date().toISOString().slice(0, 10);
+
+  // 1. Write visible root CONTEXT.md with complete transferred conversation
+  const contextLines = [
+    `# Context Handoff: ${projectName || path.basename(resolvedWorkspace)}`,
+    '',
+    `- **Handoff ID:** \`${handoffId}\``,
+    `- **Source:** ${sourceLabel} (${chatUrl || 'ephemeral/local'})`,
+    `- **Captured Turns:** ${cleanTranscript.length}`,
+    `- **Verbatim Archive:** [${handoffId}.md](${relHandoffFile})`,
+    '',
+    '## Summary / Latest Intent',
+    summary || '(See conversation transcript below)',
+    '',
+    '## Transferred Conversation',
+    ''
+  ];
+  for (let i = 0; i < cleanTranscript.length; i++) {
+    const turn = cleanTranscript[i];
+    const speaker = turn.role === 'user' ? 'USER' : (provider === 'gemini' ? 'GEMINI NEON' : 'CLAUDE');
+    contextLines.push(`### Turn ${i + 1} — ${speaker}`);
+    contextLines.push(sanitizeSnippetSecrets(turn.text || ''));
+    contextLines.push('');
+  }
+  fs.writeFileSync(path.join(resolvedWorkspace, 'CONTEXT.md'), contextLines.join('\n'), 'utf-8');
+
+  // 2. Populate .agent-state/HANDOFF.md (replace scaffold boilerplate or append active handoff note)
+  const handoffMdPath = path.join(resolvedWorkspace, '.agent-state', 'HANDOFF.md');
+  fs.mkdirSync(path.dirname(handoffMdPath), { recursive: true });
+  const existingHandoffMd = fs.existsSync(handoffMdPath) ? fs.readFileSync(handoffMdPath, 'utf-8') : '';
+  const isScaffoldDefaultHandoff = !existingHandoffMd.trim() ||
+    existingHandoffMd.includes('Establish clean, standardized repository governance and essential file structure.');
+
+  if (isNewProject || isScaffoldDefaultHandoff) {
+    const goalLine = String(firstUserTurn || summary || `Build ${projectName}`).replace(/\s+/g, ' ').trim().slice(0, 260);
+    const updatedHandoffMd = [
+      '# HANDOFF.md — Active Session State & Next Actions',
+      '',
+      `**Last Updated:** ${today}`,
+      `**Current Phase:** Inbound Handoff Ready (\`${handoffId}\`)`,
+      `**Source:** ${sourceLabel} (${isEphemeralSource ? 'ephemeral capture' : 'saved chat URL'})`,
+      '',
+      '## Goal',
+      goalLine,
+      '',
+      '## State',
+      `- Received ${cleanTranscript.length} message(s) from ${sourceLabel}.`,
+      '- Full context saved in `CONTEXT.md` and `.agent-state/handoffs/' + `${handoffId}.md\`.`,
+      `- Latest summary: ${summary}`,
+      '',
+      '## Next Actions',
+      '1. [ ] Review transferred context in `CONTEXT.md` (Verify: read file)',
+      `2. [ ] Optional Q&A & Starter File enrichment: run \`Process Brain handoff ${handoffId} in ${resolvedWorkspace}\` (Verify: Starter Files updated)`,
+      '',
+      '## Source Link',
+      `- ${chatUrl || 'N/A'}`,
+      ''
+    ].join('\n');
+    fs.writeFileSync(handoffMdPath, updatedHandoffMd, 'utf-8');
+  } else if (!existingHandoffMd.includes(handoffId)) {
+    const addendum = [
+      '',
+      `## Inbound Handoff (${handoffId} — ${today})`,
+      `- **Source:** ${sourceLabel} (${chatUrl || 'ephemeral'})`,
+      `- **Transcript:** \`CONTEXT.md\` / \`${relHandoffFile}\``,
+      `- **Summary:** ${summary}`,
+      `- **Trigger:** \`Process Brain handoff ${handoffId} in ${resolvedWorkspace}\``,
+      ''
+    ].join('\n');
+    fs.writeFileSync(handoffMdPath, `${existingHandoffMd.trimEnd()}\n${addendum}`, 'utf-8');
+  }
+
+  // 3. Populate GOALS.md on Brand New Projects if still carrying default scaffold text
+  const goalsPath = path.join(resolvedWorkspace, 'GOALS.md');
+  if (isNewProject && fs.existsSync(goalsPath)) {
+    const curGoals = fs.readFileSync(goalsPath, 'utf-8');
+    if (curGoals.includes('Define primary project mission and user outcomes.')) {
+      const cleanMission = String(firstUserTurn || summary || `Deliver ${projectName}`).replace(/\s+/g, ' ').trim().slice(0, 300);
+      const goalsBody = [
+        `# GOALS.md — ${projectName || path.basename(resolvedWorkspace)}`,
+        '',
+        '## 1. High-Level Objectives',
+        `- **Origin:** Imported from ${sourceLabel} (\`${handoffId}\`)`,
+        `- **Core Request:** ${cleanMission}`,
+        `- **Current Direction:** ${summary}`,
+        '',
+        '## 2. Reference & Context',
+        '- Read `CONTEXT.md` for the full transferred conversation.',
+        `- Read \`${relHandoffFile}\` for the raw archival capture.`,
+        ''
+      ].join('\n');
+      fs.writeFileSync(goalsPath, goalsBody, 'utf-8');
+    }
+  }
+}
+
+/**
  * Persists a browser-captured conversation into SQLite + isolated target workspace handoff file.
  * Auto-creates & scaffolds Brand New Projects so Starter Files are ready immediately.
  */
@@ -185,6 +301,17 @@ export function createInboundHandoff(params = {}) {
     transcript: cleanTranscript
   });
   fs.writeFileSync(handoffFilePath, mdBody, 'utf-8');
+  syncWorkspaceVisibleHandoffDocs({
+    handoffId,
+    provider: normProvider,
+    chatUrl,
+    isNewProject: Boolean(isNewProject),
+    isEphemeralSource,
+    projectName: projectName || path.basename(resolvedWorkspace),
+    targetWorkspace: resolvedWorkspace,
+    summary,
+    transcript: cleanTranscript
+  });
 
   const db = getDatabase();
   const now = Math.floor(Date.now() / 1000);

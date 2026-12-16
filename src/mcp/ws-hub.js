@@ -4,7 +4,13 @@ import crypto from 'node:crypto';
 export class WebSocketHub {
   constructor() {
     this.clients = new Set();
+    this.messageListeners = new Set();
     this.heartbeatInterval = null;
+  }
+
+  onMessage(listener) {
+    if (typeof listener === 'function') this.messageListeners.add(listener);
+    return () => this.messageListeners.delete(listener);
   }
 
   startHeartbeat(intervalMs = 20000) {
@@ -73,6 +79,9 @@ export class WebSocketHub {
             const data = JSON.parse(frame.payload);
             if (data.type === 'pong') {
               client.lastPong = Date.now();
+            }
+            for (const fn of this.messageListeners) {
+              try { fn(data, client); } catch {}
             }
           } catch {}
         }
