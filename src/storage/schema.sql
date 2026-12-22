@@ -193,11 +193,49 @@ CREATE TABLE IF NOT EXISTS chat_threads (
   consecutive_fail INTEGER DEFAULT 0,
   turn_count INTEGER DEFAULT 0,
   status TEXT DEFAULT 'ACTIVE',
+  project_id TEXT,
+  lineage_id TEXT,
+  parent_thread_id TEXT,
+  account_alias TEXT,
+  handoff_sha256 TEXT,
+  rotation_reason TEXT,
   created_at INTEGER NOT NULL DEFAULT (unixepoch()),
   updated_at INTEGER NOT NULL DEFAULT (unixepoch())
 );
 
 CREATE INDEX IF NOT EXISTS idx_chat_threads_task ON chat_threads(task_id);
+
+-- Project Decisions Ledger: Anti-hallucination decision records (imports land as 'proposed')
+CREATE TABLE IF NOT EXISTS project_decisions (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  slot TEXT,
+  text TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'proposed' CHECK(status IN ('proposed', 'accepted', 'rejected', 'superseded')),
+  source_handoff_id TEXT,
+  source_thread_id TEXT,
+  source_quote TEXT,
+  supersedes_id TEXT,
+  created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+  updated_at INTEGER NOT NULL DEFAULT (unixepoch())
+);
+
+CREATE INDEX IF NOT EXISTS idx_project_decisions_proj ON project_decisions(project_id, status, created_at DESC);
+
+-- Routing Audit Log: Tracks scope routing, lineage rotations, and fail-closed blocks
+CREATE TABLE IF NOT EXISTS routing_audit (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  project_id TEXT,
+  scope TEXT NOT NULL,
+  provider TEXT,
+  thread_id TEXT,
+  lineage_id TEXT,
+  action TEXT NOT NULL,
+  reason TEXT,
+  created_at INTEGER NOT NULL DEFAULT (unixepoch())
+);
+
+CREATE INDEX IF NOT EXISTS idx_routing_audit_proj ON routing_audit(project_id, created_at DESC);
 
 -- Pod Cache: Local SHA-256 idempotency cache for stateless task pods
 CREATE TABLE IF NOT EXISTS pod_cache (

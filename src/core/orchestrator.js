@@ -15,6 +15,16 @@ import { selectQuotaAwarePlan } from './quota-router.js';
 import { initDatabase } from '../storage/db.js';
 import { recordFailureEpisode, retrieveRelevantEpisodes } from '../storage/fts.js';
 import {
+  resolveProjectScope,
+  assertProjectRoutingGuard,
+  getActiveLineageHead,
+  rotateProjectChatHead,
+  bindProjectChatHead,
+  buildSuccessorSeedBrief,
+  detectRepoDecisionDrift,
+  logRoutingAudit
+} from '../storage/project-lineage.js';
+import {
   analyzePeerResponse,
   buildReactiveFollowUpPrompt,
   formatProviderHealthAlert,
@@ -789,6 +799,138 @@ export async function runTask(options = {}) {
     }
   }
 
+  const effectiveRole = options.role || (mode === 'review' ? 'verifier' : 'author');
+  let lineageState = null;
+  let successorBriefXml = '';
+  if (options.enforceProjectRouting !== false) {
+    const scopeRes = resolveProjectScope({
+      scope: options.scope || null,
+      ephemeral: ephemeral !== undefined ? ephemeral : null,
+      workspaceRoot: repoRoot,
+      projectName: options.projectName || null,
+      projectId: options.projectId || null,
+      question: effectiveGoal,
+      contextItems: options.contextItems || []
+    });
+
+    if (scopeRes.scope === 'abstain') {
+      logRoutingAudit({
+        projectId: scopeRes.workspaceProjectId || null,
+        scope: 'abstain',
+        provider: currentProvider,
+        action: 'block',
+        reason: scopeRes.reason
+      });
+      return {
+        ok: false,
+        blocked: true,
+        verified: false,
+        status: 'ROUTING_ABSTAINED',
+        reason: scopeRes.reason,
+        error: `Routing abstained (${scopeRes.reason}): refusing to guess target chat.`
+      };
+    }
+
+    if (scopeRes.scope === 'project') {
+      let activeHead = null;
+      try {
+        activeHead = getActiveLineageHead(scopeRes.projectId, currentProvider, effectiveRole);
+      } catch {}
+
+      try {
+        assertProjectRoutingGuard({
+          scope: 'project',
+          projectId: scopeRes.projectId,
+          provider: currentProvider,
+          role: effectiveRole,
+          thread: options.thread || activeHead || null,
+          contextItems: options.contextItems || [],
+          accountAlias: options.accountAlias || null,
+          expectedAccountAlias: options.expectedAccountAlias || null,
+          requireActiveHead: true,
+          allowPendingSeed: true
+        });
+      } catch (guardErr) {
+        logRoutingAudit({
+          projectId: scopeRes.projectId,
+          scope: 'project',
+          provider: currentProvider,
+          threadId: (options.thread || activeHead)?.id || null,
+          lineageId: (options.thread || activeHead)?.lineage_id || null,
+          action: 'guard_block',
+          reason: guardErr.reason || guardErr.message
+        });
+        return {
+          ok: false,
+          blocked: true,
+          verified: false,
+          status: 'ROUTING_BLOCKED',
+          reason: guardErr.reason || 'guard_block',
+          error: guardErr.message
+        };
+      }
+
+      let rotated = false;
+      let parentThreadId = activeHead?.parent_thread_id || null;
+      let rotationReason = null;
+      let targetHead = activeHead;
+
+      const needsRotation = Boolean(
+        activeHead && (
+          options.headExhausted === true ||
+          activeHead.state === 'exhausted' ||
+          activeHead.state === 'dead'
+        )
+      );
+      if (needsRotation) {
+        const brief = buildSuccessorSeedBrief({
+          projectId: scopeRes.projectId,
+          priorTranscript: options.priorTranscript || [],
+          priorText: options.priorText || '',
+          title: scopeRes.projectName || 'Project Continuation'
+        });
+        successorBriefXml = brief.xml;
+        rotationReason = options.rotationReason || (activeHead.state === 'dead' ? 'head_dead' : 'head_exhausted');
+        parentThreadId = activeHead.id;
+        targetHead = rotateProjectChatHead({
+          projectId: scopeRes.projectId,
+          provider: currentProvider,
+          role: effectiveRole,
+          reason: rotationReason,
+          accountAlias: options.accountAlias || null,
+          handoffSha256: brief.sha256,
+          workspaceRoot: repoRoot
+        });
+        rotated = true;
+      }
+
+      lineageState = {
+        projectId: scopeRes.projectId,
+        scope: 'project',
+        lineageId: targetHead?.lineage_id || null,
+        parentThreadId,
+        threadId: targetHead?.id || null,
+        chatUrl: targetHead?.chat_url || null,
+        rotated,
+        rotationReason,
+        drift: options.driftChecks
+          ? detectRepoDecisionDrift({ projectId: scopeRes.projectId, workspaceRoot: repoRoot, checks: options.driftChecks })
+          : undefined
+      };
+    } else if (scopeRes.scope === 'generic') {
+      lineageState = {
+        projectId: null,
+        scope: 'generic',
+        lineageId: null,
+        parentThreadId: null,
+        threadId: null,
+        chatUrl: null,
+        rotated: false,
+        rotationReason: scopeRes.reason
+      };
+    }
+  }
+
   let compiledPrompt = effectiveGoal;
   if (!resumeConsultationId && fullRepo) {
     const repoBundle = packFullRepoForBudget(repoRoot, { maxBytes: currentProvider === 'gemini' ? 140000 : 32000 });
@@ -848,6 +990,10 @@ export async function runTask(options = {}) {
     if (episodes.length > 0) {
       compiledPrompt = appendEpisodicLessons(compiledPrompt, episodes);
     }
+  }
+
+  if (successorBriefXml) {
+    compiledPrompt = `${successorBriefXml}\n\n---\n\n${compiledPrompt}`;
   }
 
   const estimatedTokens = estimateTokens(compiledPrompt);
@@ -939,19 +1085,27 @@ export async function runTask(options = {}) {
       });
     }
   } else {
-    outcome = await dispatch({
+    const useLineageForceNew = lineageState?.scope === 'project' && lineageState.rotated;
+    const isExplicitGeneric = String(options.scope || '').toLowerCase() === 'generic';
+    const baseDispatchPayload = {
       question: compiledPrompt,
       provider: resumeConsultationId && (!explicitProvider || explicitProvider === 'auto') ? undefined : currentProvider,
       mode,
+      role: effectiveRole,
+      projectId: lineageState?.projectId || undefined,
+      lineageId: lineageState?.lineageId || undefined,
+      scope: lineageState?.scope || options.scope || undefined,
+      threadId: lineageState?.threadId || undefined,
+      chatUrl: (!useLineageForceNew && lineageState?.chatUrl) ? lineageState.chatUrl : undefined,
       rawUserPrompt: rawUserPrompt || undefined,
       allowVerbatim,
-      forceNewChat: resumeConsultationId ? false : shouldForceNewChat,
+      forceNewChat: resumeConsultationId ? false : Boolean(shouldForceNewChat || useLineageForceNew),
       resumeConsultationId,
       sessionKey: sessionKey || undefined,
       taskId: taskId || undefined,
       sensitive: Boolean(options.sensitive),
-      persist,
-      ephemeral: ephemeral !== undefined ? ephemeral : undefined,
+      persist: lineageState?.scope === 'project' ? true : persist,
+      ephemeral: isExplicitGeneric ? true : (ephemeral !== undefined ? ephemeral : undefined),
       maxAutoHops,
       noBridge,
       includeTree: Boolean(options.includeTree) && !fullRepo,
@@ -962,7 +1116,75 @@ export async function runTask(options = {}) {
       effort: resolvedEffort,
       forceEffort: Boolean(options.forceEffort),
       modelPreference: resolvedModelPref
-    });
+    };
+    try {
+      outcome = await dispatch(baseDispatchPayload);
+    } catch (dispErr) {
+      const canAutoRotate = Boolean(
+        lineageState?.scope === 'project' &&
+        !lineageState.rotated &&
+        lineageState.threadId &&
+        /\b(exhausted|quota|rate_limit|unreachable|limit reached)\b/i.test(`${dispErr?.errorClass || ''} ${dispErr?.message || ''}`)
+      );
+      if (!canAutoRotate) throw dispErr;
+      const brief = buildSuccessorSeedBrief({
+        projectId: lineageState.projectId,
+        priorTranscript: options.priorTranscript || [],
+        priorText: options.priorText || '',
+        title: options.projectName || 'Project Continuation'
+      });
+      const prevId = lineageState.threadId;
+      const rotatedHead = rotateProjectChatHead({
+        projectId: lineageState.projectId,
+        provider: currentProvider,
+        role: effectiveRole,
+        reason: 'dispatch_exhausted',
+        accountAlias: options.accountAlias || null,
+        handoffSha256: brief.sha256,
+        workspaceRoot: repoRoot
+      });
+      lineageState = {
+        ...lineageState,
+        rotated: true,
+        parentThreadId: prevId,
+        threadId: rotatedHead.id,
+        lineageId: rotatedHead.lineage_id,
+        chatUrl: null,
+        rotationReason: 'dispatch_exhausted'
+      };
+      outcome = await dispatch({
+        ...baseDispatchPayload,
+        question: `${brief.xml}\n\n---\n\n${compiledPrompt}`,
+        threadId: rotatedHead.id,
+        lineageId: rotatedHead.lineage_id,
+        chatUrl: undefined,
+        forceNewChat: true,
+        resumeConsultationId: null
+      });
+    }
+  }
+
+  if (lineageState?.scope === 'project' && outcome?.chatUrl) {
+    try {
+      const bound = bindProjectChatHead({
+        projectId: lineageState.projectId,
+        provider: outcome.provider || currentProvider,
+        role: effectiveRole,
+        workspaceRoot: repoRoot,
+        chatUrl: outcome.chatUrl,
+        threadId: lineageState.threadId || null,
+        lineageId: lineageState.lineageId || null,
+        accountAlias: options.accountAlias || null,
+        rotationReason: lineageState.rotationReason || 'dispatch_bind',
+        mode
+      });
+      lineageState = {
+        ...lineageState,
+        threadId: bound.id,
+        lineageId: bound.lineage_id,
+        chatUrl: bound.chat_url
+      };
+    } catch {}
   }
 
   if (outcome.needsClarification) {
@@ -1077,6 +1299,7 @@ export async function runTask(options = {}) {
       analysis,
       health: analysis.health,
       alerts,
+      lineage: lineageState || undefined,
       responseText: combinedText
     };
   }

@@ -12,6 +12,7 @@ import { extractClarificationRequest, resolveCodeQuestions } from '../core/clari
 import { formatRepoTree } from '../core/repo-explorer.js';
 import { compileClarificationReply, injectInteractiveBridgeHint, lintPeerPrompt } from '../core/prompt-compiler.js';
 import { getActiveThread, getRecentActiveThread, recordThreadTurn, retireThread, decideChatLifecycle } from '../storage/threads.js';
+import { bindProjectChatHead } from '../storage/project-lineage.js';
 import { classifyProviderErrorText, computeRequestSignature, FailureCircuitBreaker } from '../core/circuit-breaker.js';
 import { formatProviderHealthAlert, isTurn1NegationResponse } from '../core/dialogue.js';
 import { discoverProjects, createInboundHandoff, listInboundHandoffs, DEFAULT_PROJECTS_ROOT } from '../core/reverse-handoff.js';
@@ -566,16 +567,34 @@ export class RemoteMCPServer {
                 if (!snapshot?.ephemeral && rawThread && metadata?.chatUrl) {
                   const promptTok = Number(snapshot?.estimatedTokens || Math.ceil(String(rowObj.question || '').length / 4));
                   const respTok = Math.ceil(String(responseText || '').length / 4);
-                  recordThreadTurn(threadId, rowObj.task_id, metadata.chatUrl, {
-                    provider: snapProvider,
-                    workspace: snapshot?.workspaceRoot || null,
-                    role: snapshot?.role || 'author',
-                    model: metadata?.observedModel || snapshot?.modelPreference || null,
-                    mode: snapshot?.mode || null,
-                    threadKey: snapshot?.threadKey || metadata?.threadKey || threadId,
-                    scopeKey: snapshot?.scopeKey !== undefined ? snapshot.scopeKey : undefined,
-                    tokensEst: Number(metadata?.tokensEst || (promptTok + respTok))
-                  });
+                  if (snapshot?.projectId) {
+                    try {
+                      bindProjectChatHead({
+                        projectId: snapshot.projectId,
+                        provider: snapProvider,
+                        role: snapshot?.role || 'author',
+                        workspaceRoot: snapshot?.workspaceRoot || null,
+                        chatUrl: metadata.chatUrl,
+                        threadId,
+                        taskId: rowObj.task_id || null,
+                        lineageId: snapshot?.lineageId || null,
+                        model: metadata?.observedModel || snapshot?.modelPreference || null,
+                        mode: snapshot?.mode || null,
+                        rotationReason: snapshot?.lifecycleReason || 'daemon_turn'
+                      });
+                    } catch {}
+                  } else {
+                    recordThreadTurn(threadId, rowObj.task_id, metadata.chatUrl, {
+                      provider: snapProvider,
+                      workspace: snapshot?.workspaceRoot || null,
+                      role: snapshot?.role || 'author',
+                      model: metadata?.observedModel || snapshot?.modelPreference || null,
+                      mode: snapshot?.mode || null,
+                      threadKey: snapshot?.threadKey || metadata?.threadKey || threadId,
+                      scopeKey: snapshot?.scopeKey !== undefined ? snapshot.scopeKey : undefined,
+                      tokensEst: Number(metadata?.tokensEst || (promptTok + respTok))
+                    });
+                  }
                 }
               };
 
@@ -1150,6 +1169,8 @@ export class RemoteMCPServer {
                     provider: normProvider,
                     mode: resolvedMode,
                     role: role || undefined,
+                    projectId: data.projectId || undefined,
+                    lineageId: data.lineageId || undefined,
                     workspaceRoot: effectiveWorkspaceRoot || undefined,
                     requestHash,
                     topicHash,

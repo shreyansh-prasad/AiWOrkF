@@ -22,7 +22,13 @@ export function ensureChatThreadsSchema(db) {
       ['thread_key', 'TEXT'],
       ['scope_key', 'TEXT'],
       ['generation', 'INTEGER NOT NULL DEFAULT 0'],
-      ['retired_reason', 'TEXT']
+      ['retired_reason', 'TEXT'],
+      ['project_id', 'TEXT'],
+      ['lineage_id', 'TEXT'],
+      ['parent_thread_id', 'TEXT'],
+      ['account_alias', 'TEXT'],
+      ['handoff_sha256', 'TEXT'],
+      ['rotation_reason', 'TEXT']
     ];
     for (const [col, def] of additions) {
       if (!cols.has(col)) {
@@ -44,6 +50,7 @@ export function ensureChatThreadsSchema(db) {
     db.exec('CREATE INDEX IF NOT EXISTS idx_chat_threads_workspace ON chat_threads(workspace, provider, role)');
     db.exec('CREATE UNIQUE INDEX IF NOT EXISTS ux_chat_threads_active_key ON chat_threads(thread_key) WHERE status = \'ACTIVE\'');
     db.exec('CREATE INDEX IF NOT EXISTS ix_chat_threads_ws_lookup ON chat_threads(provider, workspace, role, status, scope_key, updated_at DESC)');
+    db.exec("CREATE UNIQUE INDEX IF NOT EXISTS ux_chat_threads_lineage_head ON chat_threads(project_id, provider, COALESCE(role, 'author')) WHERE status = 'ACTIVE' AND project_id IS NOT NULL AND lineage_id IS NOT NULL");
     migratedDbs.add(db);
   } catch {
     // Allow retry on transient init

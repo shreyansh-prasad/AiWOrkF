@@ -2,7 +2,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { getDatabase, transaction, generateId } from '../storage/db.js';
-import { recordThreadTurn } from '../storage/threads.js';
+import {
+  ensureProjectIdentity,
+  computeHandoffSha256,
+  bindProjectChatHead,
+  stageProposedDecisionsFromTranscript
+} from '../storage/project-lineage.js';
 import { scaffoldRepository } from '../cli/scaffold.js';
 import { formatRepoTree, readRepoFile, resolveSafeRepoPath, sanitizeSnippetSecrets } from './repo-explorer.js';
 import { compilePeerPrompt } from './prompt-compiler.js';
@@ -301,6 +306,7 @@ export function createInboundHandoff(params = {}) {
     transcript: cleanTranscript
   });
   fs.writeFileSync(handoffFilePath, mdBody, 'utf-8');
+  const handoffSha256 = computeHandoffSha256(mdBody);
   syncWorkspaceVisibleHandoffDocs({
     handoffId,
     provider: normProvider,
@@ -315,21 +321,14 @@ export function createInboundHandoff(params = {}) {
 
   const db = getDatabase();
   const now = Math.floor(Date.now() / 1000);
-  const normProjKey = normalizeWorkspacePath(resolvedWorkspace);
   let projectId = null;
 
   transaction(() => {
-    const allProjects = db.prepare('SELECT id, repository_path FROM projects WHERE repository_path IS NOT NULL').all();
-    const matchedProj = allProjects.find(p => normalizeWorkspacePath(p.repository_path) === normProjKey);
-    if (matchedProj) {
-      projectId = matchedProj.id;
-    } else {
-      projectId = generateId('proj');
-      db.prepare(`
-        INSERT INTO projects (id, name, description, repository_path, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?)
-      `).run(projectId, projectName || path.basename(resolvedWorkspace), `Project at ${resolvedWorkspace}`, resolvedWorkspace, now, now);
-    }
+    const identity = ensureProjectIdentity(resolvedWorkspace, {
+      projectName: projectName || path.basename(resolvedWorkspace),
+      db
+    });
+    projectId = identity.projectId;
 
     db.prepare(`
       INSERT INTO inbound_handoffs (
@@ -355,11 +354,31 @@ export function createInboundHandoff(params = {}) {
     );
   });
 
+  const threadId = `${normProvider}:handoff:${handoffId}`;
   if (resumable) {
     try {
-      recordThreadTurn(`${normProvider}:handoff:${handoffId}`, handoffId, chatUrl);
+      bindProjectChatHead({
+        projectId,
+        provider: normProvider,
+        role: 'author',
+        workspaceRoot: resolvedWorkspace,
+        chatUrl,
+        threadId,
+        taskId: handoffId,
+        handoffSha256,
+        rotationReason: 'reverse_handoff'
+      });
     } catch {}
   }
+
+  try {
+    stageProposedDecisionsFromTranscript({
+      projectId,
+      handoffId,
+      threadId: resumable ? threadId : null,
+      transcript: cleanTranscript
+    });
+  } catch {}
 
   return {
     ok: true,
@@ -372,6 +391,7 @@ export function createInboundHandoff(params = {}) {
     chatUrl: chatUrl || null,
     isEphemeralSource,
     handoffFilePath,
+    handoffSha256,
     triggerPrompt: `Process Brain handoff ${handoffId} in ${resolvedWorkspace}`
   };
 }
