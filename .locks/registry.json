@@ -5,9 +5,9 @@
     {
       "id": "LOCK-001",
       "kind": "behavior",
-      "statement": "Claude consultations group into native Sidebar Custom Group via Move to group -> New group -> 'Antigravity' -> Group by Custom (plus ungrouped BK chats).",
+      "statement": "Claude consultations group into native Sidebar Custom Group 'Antigravity' via Base-UI Move to group/section OR Claude's native user_settings (ccd/dframe-store) API (never Projects API or fake CSS drawer).",
       "ratifiedBy": "User",
-      "ratifiedAt": "2026-12-06",
+      "ratifiedAt": "2026-12-16",
       "contractTest": {
         "path": "tests/locks/lock-001-claude-grouping.test.js",
         "sha256": "2e0f3272e6c1771105fc855abb90c04f4afa40855aa1142a3d5a1f3aa195ff7d"
@@ -15,7 +15,7 @@
       "guards": [
         {
           "path": "extension/content.js",
-          "symbols": ["ensureChatInAntigravityGroup", "findRowForChatLink", "isChatInFolder", "fillAndSubmitNewGroupModal"]
+          "symbols": ["ensureChatInAntigravityGroup", "syncClaudeCustomGroupsViaUserSettings", "findRowForChatLink", "isChatInFolder", "fillAndSubmitNewGroupModal"]
         }
       ],
       "forbidden": [
@@ -32,8 +32,8 @@
         }
       ],
       "premise": {
-        "claim": "claude.ai sidebar row menu exposes Move to group and New group modal",
-        "lastGreen": "2026-12-06T10:16:21Z"
+        "claim": "claude.ai sidebar uses Base-UI Move to group/section and persists customGroups/customGroupAssignments in GET/PUT /api/claude_code/organizations/{orgId}/user_settings (ccd/dframe-store)",
+        "lastGreen": "2026-12-16T07:20:00Z"
       },
       "status": "active",
       "reviewBy": "2027-03-01"
@@ -100,6 +100,45 @@
       "premise": {
         "claim": "chat_threads persists provider, model, workspace, role, state",
         "lastGreen": "2026-12-06T10:16:21Z"
+      },
+      "status": "active",
+      "reviewBy": "2027-03-01"
+    },
+    {
+      "id": "LOCK-004",
+      "kind": "behavior",
+      "statement": "Claude custom sidebar groups persist via GET/PUT /api/claude_code/organizations/{orgId}/user_settings (ccd/dframe-store), Incognito routes to /new?incognito=true and verifies [data-incognito], and failed ephemeral deletes auto-group into 'Antigravity'.",
+      "ratifiedBy": "User",
+      "ratifiedAt": "2026-12-16",
+      "contractTest": {
+        "path": "tests/locks/lock-004-claude-custom-groups-and-incognito.test.js",
+        "sha256": "475d1ebc9f9de48acc3bbfd31001bcced5798c7aaf4fd3824a5bb9c0b5eac29e"
+      },
+      "guards": [
+        {
+          "path": "extension/content.js",
+          "symbols": ["syncClaudeCustomGroupsViaUserSettings", "enableClaudeIncognitoIfNeeded", "disableClaudeIncognitoIfNeeded"]
+        },
+        {
+          "path": "extension/background.js",
+          "symbols": ["PROVIDER_CONFIG", "getOrOpenProviderTab"]
+        }
+      ],
+      "forbidden": [
+        {
+          "glob": "extension/**",
+          "regex": "assignClaudeProjectViaApi|renderClaudeAntigravityDrawer|syncClaudeAntigravityHideCss"
+        }
+      ],
+      "rejected": [
+        {
+          "what": "Navigating directly to /incognito 404 or returning true blindly from enableClaudeIncognitoIfNeeded without verifying [data-incognito]",
+          "why": "/incognito renders Page not found and unverified clicks leak ephemeral runs into Recents ungrouped"
+        }
+      ],
+      "premise": {
+        "claim": "claude.ai custom groups live in user_settings ccd/dframe-store and Incognito uses /new?incognito=true with [data-incognito]",
+        "lastGreen": "2026-12-16T07:22:00Z"
       },
       "status": "active",
       "reviewBy": "2027-03-01"

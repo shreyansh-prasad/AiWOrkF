@@ -39,6 +39,7 @@ function makeDomNode({
     getBoundingClientRect: () => ({ left: 10, top: 10, right: 110, bottom: 34, width: 100, height: 24 }),
     getAttribute: (k) => (k === 'id' ? node.id : (k === 'href' ? node.href : (attrs[k] ?? null))),
     setAttribute: (k, v) => { attrs[k] = String(v); if (k === 'id') node.id = String(v); },
+    removeAttribute: (k) => { delete attrs[k]; },
     hasAttribute: (k) => k in attrs,
     addEventListener: (t, fn) => {
       if (!listeners.has(t)) listeners.set(t, []);
@@ -125,6 +126,17 @@ function matchesSimpleSelector(el, selectorList) {
     if (sel.startsWith('#') && el.id === sel.slice(1)) return true;
     if (sel.startsWith('.') && el.classList?.contains(sel.slice(1).split('[')[0])) return true;
     if (sel === '[data-is-streaming]' && el.hasAttribute('data-is-streaming')) return true;
+    if (sel === '[data-incognito]' && el.hasAttribute('data-incognito')) return true;
+    if (sel === '[data-list-menu]' && el.hasAttribute('data-list-menu')) return true;
+    if (sel === '[data-testid="sidebar"]' && el.getAttribute('data-testid') === 'sidebar') return true;
+    if (sel === '[data-testid="chat-title-menu"]' && el.getAttribute('data-testid') === 'chat-title-menu') return true;
+    if (sel === '[data-action="title"]' && el.getAttribute('data-action') === 'title') return true;
+    if (sel === '[data-group-label]' && el.hasAttribute('data-group-label')) return true;
+    if (sel === '[data-group-name]' && el.hasAttribute('data-group-name')) return true;
+    if (sel === '[data-section-name]' && el.hasAttribute('data-section-name')) return true;
+    if (sel === '[role="menuitemradio"]' && el.getAttribute('role') === 'menuitemradio') return true;
+    if (sel === '[role="option"]' && el.getAttribute('role') === 'option') return true;
+    if (sel === 'section' && el.tagName === 'SECTION') return true;
     if (sel === '[data-testid="user-message"]' && el.getAttribute('data-testid') === 'user-message') return true;
     if (sel === '[data-testid="chat-column"]' && el.getAttribute('data-testid') === 'chat-column') return true;
     if (sel === '[data-testid="primary-pane"]' && el.getAttribute('data-testid') === 'primary-pane') return true;
@@ -138,10 +150,18 @@ function matchesSimpleSelector(el, selectorList) {
     }
     if (sel.includes('aria-label^="More options"') && (el.getAttribute('aria-label') || '').toLowerCase().startsWith('more options')) return true;
     if (sel.includes('aria-label*="More options"') && (el.getAttribute('aria-label') || '').toLowerCase().includes('more options')) return true;
+    if (sel.includes('aria-label="Use incognito"') && (el.getAttribute('aria-label') || '').toLowerCase() === 'use incognito') return true;
+    if (sel.includes('aria-label*="incognito"') && (el.getAttribute('aria-label') || '').toLowerCase().includes('incognito')) return true;
+    if (sel.includes('data-testid="chat-title-menu"') && el.getAttribute('data-testid') === 'chat-title-menu') return true;
     if (sel.includes('font-claude-response') && String(el.className).includes('font-claude-response')) return true;
     if (sel.includes('data-testid="assistant-message"') && el.getAttribute('data-testid') === 'assistant-message') return true;
     if (sel.includes('data-test-render-count') && el.hasAttribute('data-test-render-count')) return true;
     if (sel.includes('button[aria-label*="Copy"') && el.tagName === 'BUTTON' && /copy/i.test(el.getAttribute('aria-label') || '')) return true;
+    const hrefExactMatch = sel.match(/a\[href="([^"]+)"\]/);
+    if (hrefExactMatch) {
+      if (el.tagName === 'A' && String(el.href) === hrefExactMatch[1]) return true;
+      continue;
+    }
     const hrefMatch = sel.match(/a\[href\*="([^"]+)"\]/);
     if (hrefMatch) {
       if (el.tagName === 'A' && String(el.href).includes(hrefMatch[1])) return true;
@@ -182,7 +202,7 @@ function loadContentVm(rootDoc, opts = {}) {
   const windowListeners = new Map();
   const ctx = vm.createContext({
     window: {
-      location: { href: `https://claude.ai${urlPath}`, pathname: urlPath, origin: 'https://claude.ai', search: '' },
+      location: { href: `https://claude.ai${urlPath}${opts.urlSearch || ''}`, pathname: urlPath, origin: 'https://claude.ai', search: opts.urlSearch || '' },
       addEventListener(type, fn) {
         if (!windowListeners.has(type)) windowListeners.set(type, []);
         windowListeners.get(type).push(fn);
@@ -227,6 +247,8 @@ function loadContentVm(rootDoc, opts = {}) {
     InputEvent: class { constructor(type, opts = {}) { this.type = type; Object.assign(this, opts); } },
     FocusEvent: class { constructor(type, opts = {}) { this.type = type; Object.assign(this, opts); } },
     console: { log() {}, warn() {}, error() {} },
+    fetch: opts.fetch,
+    crypto: opts.crypto || globalThis.crypto,
     setTimeout,
     clearTimeout,
     setInterval: () => 1,
@@ -1025,5 +1047,349 @@ test('Slice B: Claude Reply Selectors, Header Options, Smoke Cleanup & Antigravi
     const detectedHdr = ctx.findGroupHeader('Antigravity');
     assert.ok(detectedHdr, 'findGroupHeader must detect section[data-group-label="Antigravity"]');
     assert.strictEqual(ctx.isChatInFolder(detectedHdr, '/chat/base-ui-sec-1'), true, 'isChatInFolder must confirm chat inside [data-group-label] section');
+  });
+
+  await t.test('11. Live user_settings (ccd/dframe-store) API creates missing Antigravity group, forces custom mode, retries 412, and only moves this account BK chats', async () => {
+    const curId = 'aaaa1111-2222-3333-4444-555566667777';
+    const backlogId = 'bbbb1111-2222-3333-4444-555566667777';
+    const otherAcctId = 'cccc9999-8888-7777-6666-555544443333';
+    let serverChecksum = 'sha256:sum1';
+    let failFirstPut = true;
+    let putCount = 0;
+    const putHeaders = [];
+    let dframeStore = {
+      state: {
+        groupByByMode: { cowork: 'none' },
+        sortByByMode: {},
+        customGroups: [{ id: 'cg-manual-1', name: 'Work', mode: 'cowork' }],
+        customGroupAssignments: { 'chat:user-manual-1': 'cg-manual-1' },
+        customGroupOrder: { 'cg-manual-1': ['chat:user-manual-1'] }
+      },
+      version: 1,
+      updatedAt: 1000
+    };
+
+    const bodyEl = makeDomNode({ tagName: 'BODY', children: [makeDomNode({ tagName: 'NAV' })] });
+    const doc = {
+      cookie: 'lastActiveOrg=org-acct-2',
+      body: bodyEl,
+      head: makeDomNode({ tagName: 'HEAD' }),
+      getElementById: (id) => bodyEl.querySelector(`#${id}`),
+      querySelector: (s) => bodyEl.querySelector(s),
+      querySelectorAll: (s) => bodyEl.querySelectorAll(s),
+      createElement: (tag) => makeDomNode({ tagName: tag.toUpperCase() }),
+      dispatchEvent() {},
+      addEventListener() {}
+    };
+
+    const mockFetch = async (url, init = {}) => {
+      const u = String(url);
+      if (u.includes('/api/organizations/org-acct-2/chat_conversations_v2')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ([{ uuid: curId }, { uuid: backlogId }, { uuid: 'user-manual-1' }])
+        };
+      }
+      if (u.endsWith('/api/organizations')) {
+        return { ok: true, status: 200, json: async () => ([{ uuid: 'org-acct-2', capabilities: ['chat'] }]) };
+      }
+      if (u.includes('/api/claude_code/organizations/org-acct-2/user_settings')) {
+        if ((init.method || 'GET').toUpperCase() === 'PUT') {
+          putCount++;
+          putHeaders.push(init.headers || {});
+          if (failFirstPut) {
+            failFirstPut = false;
+            serverChecksum = 'sha256:sum2';
+            return { ok: false, status: 412, json: async () => ({ error: 'precondition_failed' }) };
+          }
+          const reqBody = JSON.parse(init.body);
+          dframeStore = JSON.parse(reqBody.entries['ccd/dframe-store']);
+          serverChecksum = 'sha256:sum3';
+          return { ok: true, status: 200, json: async () => ({ checksum: serverChecksum }) };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            checksum: serverChecksum,
+            content: { entries: { 'ccd/dframe-store': JSON.stringify(dframeStore) } }
+          })
+        };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    };
+
+    const { ctx, storageData } = loadContentVm(doc, {
+      urlPath: `/chat/${curId}`,
+      fetch: mockFetch,
+      storageInitial: {
+        bkTrackedClaudeChats: [
+          { id: curId, path: `/chat/${curId}`, grouped: false, addedAt: 30 },
+          { id: backlogId, path: `/chat/${backlogId}`, grouped: false, addedAt: 20 },
+          { id: otherAcctId, path: `/chat/${otherAcctId}`, grouped: false, addedAt: 10 }
+        ]
+      }
+    });
+
+    const res = await ctx.ensureChatInAntigravityGroup('Antigravity');
+    assert.strictEqual(res.success, true, 'user_settings path must succeed even when sidebar DOM has Recents/no Antigravity');
+    assert.strictEqual(putCount, 2, 'Must retry 412 checksum conflict cleanly with refreshed sha256 checksum');
+    assert.strictEqual(putHeaders[0]['if-match'], 'sha256:sum1');
+    assert.strictEqual(putHeaders[1]['if-match'], 'sha256:sum2');
+    assert.strictEqual(dframeStore.state.groupByByMode.cowork, 'custom', 'Must switch sidebar mode to custom groups');
+
+    const agGroup = dframeStore.state.customGroups.find(g => g.name === 'Antigravity');
+    assert.ok(agGroup && agGroup.id.startsWith('cg-'), 'Must create Antigravity cg-<uuid> group automatically');
+    assert.strictEqual(dframeStore.state.customGroupAssignments[`chat:${curId}`], agGroup.id);
+    assert.strictEqual(dframeStore.state.customGroupAssignments[`chat:${backlogId}`], agGroup.id);
+    assert.strictEqual(dframeStore.state.customGroupAssignments[`chat:${otherAcctId}`], undefined, 'Must not inject another account chat IDs into this org');
+    assert.strictEqual(dframeStore.state.customGroupAssignments['chat:user-manual-1'], 'cg-manual-1', 'Must preserve user manual group/chats');
+    assert.strictEqual((storageData.bkTrackedClaudeChats || []).find(c => c.id === curId)?.grouped, true);
+  });
+
+  await t.test('12. Reliable Incognito: clicks Use incognito SPA link from /chat/ via .click() (bypassing .cs-rail overlap), verifies [data-incognito], never lies on failure, and exits cleanly', async () => {
+    let curPath = '/chat/old-chat-1';
+    let curSearch = '';
+    const mainWrap = makeDomNode({ tagName: 'DIV' });
+    const useIncognitoLink = makeDomNode({
+      tagName: 'A',
+      attrs: { role: 'button', 'aria-label': 'Use incognito', href: '/new?incognito=true' },
+      onClick: () => {
+        curPath = '/new';
+        curSearch = '?incognito=true';
+        ctx.window.location.pathname = curPath;
+        ctx.window.location.search = curSearch;
+        ctx.window.location.href = `https://claude.ai${curPath}${curSearch}`;
+        mainWrap.setAttribute('data-incognito', '');
+        if (sidebarEl.parentElement) sidebarEl.parentElement.removeChild(sidebarEl);
+        if (useIncognitoLink.parentElement) useIncognitoLink.parentElement.removeChild(useIncognitoLink);
+        bodyEl.appendChild(exitIncognitoBtn);
+      }
+    });
+    const newChatNavLink = makeDomNode({
+      tagName: 'A',
+      href: '/new',
+      onClick: () => {
+        curPath = '/new';
+        curSearch = '';
+        ctx.window.location.pathname = '/new';
+        ctx.window.location.href = 'https://claude.ai/new';
+        if (!useIncognitoLink.parentElement) bodyEl.appendChild(useIncognitoLink);
+      }
+    });
+    const exitIncognitoBtn = makeDomNode({
+      tagName: 'BUTTON',
+      innerText: 'Exit incognito',
+      onClick: () => {
+        curPath = '/new';
+        curSearch = '';
+        ctx.window.location.pathname = '/new';
+        ctx.window.location.search = '';
+        ctx.window.location.href = 'https://claude.ai/new';
+        mainWrap.removeAttribute('data-incognito');
+        if (exitIncognitoBtn.parentElement) exitIncognitoBtn.parentElement.removeChild(exitIncognitoBtn);
+        if (!sidebarEl.parentElement) bodyEl.appendChild(sidebarEl);
+      }
+    });
+    const sidebarEl = makeDomNode({ tagName: 'DIV', attrs: { 'data-testid': 'sidebar' }, children: [newChatNavLink] });
+    const bodyEl = makeDomNode({ tagName: 'BODY', children: [sidebarEl, mainWrap] });
+    const doc = {
+      body: bodyEl,
+      head: makeDomNode({ tagName: 'HEAD' }),
+      getElementById: (id) => bodyEl.querySelector(`#${id}`),
+      querySelector: (s) => bodyEl.querySelector(s),
+      querySelectorAll: (s) => bodyEl.querySelectorAll(s),
+      createElement: (tag) => makeDomNode({ tagName: tag.toUpperCase() }),
+      dispatchEvent() {},
+      addEventListener() {}
+    };
+
+    const { ctx } = loadContentVm(doc, { urlPath: curPath });
+    const entered = await ctx.enableClaudeIncognitoIfNeeded();
+    assert.strictEqual(entered, true, 'Must navigate from /chat/ to /new and click Use incognito to activate [data-incognito]');
+    assert.strictEqual(Boolean(doc.querySelector('[data-incognito]')), true, 'Must verify [data-incognito] is active');
+
+    const exited = await ctx.disableClaudeIncognitoIfNeeded();
+    assert.strictEqual(exited, true, 'Must click Exit incognito button and restore sidebar');
+    assert.strictEqual(Boolean(doc.querySelector('[data-incognito]')), false);
+
+    // Must return false honestly if Use incognito click fails to mount [data-incognito]
+    const brokenIncogLink = makeDomNode({ tagName: 'A', attrs: { role: 'button', 'aria-label': 'Use incognito', href: '/new?incognito=true' } });
+    const brokenBody = makeDomNode({ tagName: 'BODY', children: [brokenIncogLink] });
+    const brokenDoc = {
+      body: brokenBody,
+      head: makeDomNode({ tagName: 'HEAD' }),
+      getElementById: () => null,
+      querySelector: (s) => brokenBody.querySelector(s),
+      querySelectorAll: (s) => brokenBody.querySelectorAll(s),
+      createElement: (tag) => makeDomNode({ tagName: tag.toUpperCase() }),
+      dispatchEvent() {},
+      addEventListener() {}
+    };
+    const { ctx: brokenCtx } = loadContentVm(brokenDoc, { urlPath: '/new' });
+    const brokenRes = await brokenCtx.enableClaudeIncognitoIfNeeded();
+    assert.strictEqual(brokenRes, false, 'Must NEVER return true when [data-incognito] failed to activate');
+  });
+
+  await t.test('13. CLEANUP_EPHEMERAL tries fixed header chat-title-menu Delete, and groups leaked non-sensitive chat into Antigravity if deletion fails', async () => {
+    const leakedId = 'dddd1111-2222-3333-4444-555566667777';
+    let putBody = null;
+    let listenerFn = null;
+
+    const headerTitleMenuBtn = makeDomNode({
+      tagName: 'BUTTON',
+      attrs: { 'data-testid': 'chat-title-menu', 'data-action': 'title', 'aria-label': 'More options for Leaked Ephemeral' }
+      // Intentionally does NOT open a delete menu to force deletion failure fallback
+    });
+    const headerEl = makeDomNode({ tagName: 'HEADER', children: [headerTitleMenuBtn] });
+    const navEl = makeDomNode({ tagName: 'NAV' });
+    const bodyEl = makeDomNode({ tagName: 'BODY', children: [navEl, headerEl] });
+    const doc = {
+      cookie: 'lastActiveOrg=org-leak-1',
+      body: bodyEl,
+      head: makeDomNode({ tagName: 'HEAD' }),
+      getElementById: () => null,
+      querySelector: (s) => bodyEl.querySelector(s),
+      querySelectorAll: (s) => bodyEl.querySelectorAll(s),
+      createElement: (tag) => makeDomNode({ tagName: tag.toUpperCase() }),
+      dispatchEvent() {},
+      addEventListener() {}
+    };
+
+    const code = fs.readFileSync(path.resolve('extension/content.js'), 'utf-8');
+    const ctx = vm.createContext({
+      window: {
+        location: { href: `https://claude.ai/chat/${leakedId}`, pathname: `/chat/${leakedId}`, origin: 'https://claude.ai', search: '' },
+        addEventListener() {}, removeEventListener() {}, getComputedStyle: (el) => el.style || {}, postMessage() {}
+      },
+      document: doc,
+      fetch: async (url, init = {}) => {
+        if (String(url).includes('/api/claude_code/organizations/org-leak-1/user_settings')) {
+          if ((init.method || 'GET').toUpperCase() === 'PUT') {
+            putBody = JSON.parse(init.body);
+            return { ok: true, status: 200, json: async () => ({ checksum: 'sha256:after' }) };
+          }
+          return {
+            ok: true, status: 200,
+            json: async () => ({ checksum: 'sha256:before', content: { entries: { 'ccd/dframe-store': JSON.stringify({ state: { groupByByMode: { cowork: 'none' }, customGroups: [], customGroupAssignments: {}, customGroupOrder: {} }, version: 1, updatedAt: 1 }) } } })
+          };
+        }
+        return { ok: true, status: 200, json: async () => ([{ uuid: 'org-leak-1', capabilities: ['chat'] }]) };
+      },
+      chrome: {
+        runtime: {
+          connect: () => ({ onDisconnect: { addListener() {} } }),
+          onMessage: { addListener(fn) { listenerFn = fn; } },
+          sendMessage(_m, cb) { cb && cb({ ok: true }); }
+        },
+        storage: { local: { get(_k, cb) { cb && cb({}); }, set(_v, cb) { cb && cb(); } } }
+      },
+      MutationObserver: class { observe() {} disconnect() {} },
+      MouseEvent: class { constructor(t, o = {}) { this.type = t; Object.assign(this, o); } },
+      PointerEvent: class { constructor(t, o = {}) { this.type = t; Object.assign(this, o); } },
+      KeyboardEvent: class { constructor(t, o = {}) { this.type = t; Object.assign(this, o); } },
+      InputEvent: class { constructor(t, o = {}) { this.type = t; Object.assign(this, o); } },
+      FocusEvent: class { constructor(t, o = {}) { this.type = t; Object.assign(this, o); } },
+      console: { log() {}, warn() {}, error() {} },
+      setTimeout, clearTimeout, setInterval: () => 1, clearInterval: () => {},
+      Map, Set, JSON, Date, Promise, RegExp, globalThis: {}
+    });
+    ctx.globalThis = ctx;
+    vm.runInContext(code, ctx);
+
+    assert.strictEqual(typeof listenerFn, 'function');
+    const resp = await new Promise((resolve) => {
+      listenerFn({ type: 'CLEANUP_EPHEMERAL', chatUrl: `https://claude.ai/chat/${leakedId}`, fallbackGroup: true }, {}, resolve);
+    });
+    assert.strictEqual(resp.deleted, false, 'Must report honest deleted: false');
+    assert.strictEqual(resp.grouped, true, 'Must auto-group un-deleted non-sensitive chat into Antigravity before leaving');
+    assert.ok(putBody, 'Must persist Antigravity group assignment when leaked ephemeral chat could not be deleted');
+  });
+
+  await t.test('14. Live Base-UI sidebar DOM without data-testid creates Antigravity via New group… ellipsis modal cleanly when fetch is absent', async () => {
+    let clickedAddProject = false;
+    let modalSubmitted = false;
+    const targetPath = '/chat/bui-live-1';
+
+    const inputEl = makeDomNode({ tagName: 'INPUT', attrs: { placeholder: 'Group name', 'aria-label': 'Group name' } });
+    inputEl.value = '';
+    const createBtn = makeDomNode({
+      tagName: 'BUTTON',
+      attrs: { type: 'submit' },
+      innerText: 'Create group',
+      onClick: () => {
+        if (!inputEl.value) return;
+        modalSubmitted = true;
+        if (dialogEl.parentElement) dialogEl.parentElement.removeChild(dialogEl);
+        if (!agSection.parentElement) navEl.insertBefore(agSection);
+        agUl.appendChild(chatRow);
+      }
+    });
+    const dialogEl = makeDomNode({
+      tagName: 'DIV',
+      attrs: { role: 'dialog', 'aria-label': 'New group' },
+      children: [makeDomNode({ tagName: 'H2', innerText: 'New group' }), inputEl, createBtn]
+    });
+    const newGroupMenuItem = makeDomNode({
+      tagName: 'DIV',
+      attrs: { role: 'menuitem' },
+      innerText: 'New group…',
+      onClick: () => {
+        if (subMenu.parentElement) subMenu.parentElement.removeChild(subMenu);
+        if (rowMenu.parentElement) rowMenu.parentElement.removeChild(rowMenu);
+        if (!dialogEl.parentElement) bodyEl.appendChild(dialogEl);
+      }
+    });
+    const subMenu = makeDomNode({ tagName: 'DIV', id: 'sub-bui', attrs: { role: 'menu', 'aria-label': 'Move to group', 'data-state': 'open' }, children: [newGroupMenuItem] });
+    const moveOpt = makeDomNode({ tagName: 'DIV', attrs: { role: 'menuitem', 'aria-controls': 'sub-bui' }, innerText: 'Move to group' });
+    const origMoveDispatch = moveOpt.dispatchEvent.bind(moveOpt);
+    moveOpt.dispatchEvent = (ev) => {
+      if (ev && (ev.type === 'pointermove' || ev.type === 'mouseenter' || (ev.type === 'keydown' && ev.key === 'ArrowRight'))) {
+        if (!subMenu.parentElement) bodyEl.appendChild(subMenu);
+      }
+      return origMoveDispatch(ev);
+    };
+    const rowMenu = makeDomNode({
+      tagName: 'DIV',
+      attrs: { role: 'menu', 'aria-label': 'More options for Base UI Chat', 'data-state': 'open' },
+      children: [
+        makeDomNode({ tagName: 'DIV', attrs: { role: 'menuitem' }, innerText: 'Add to project', onClick: () => { clickedAddProject = true; } }),
+        moveOpt
+      ]
+    });
+    const dotsBtn = makeDomNode({
+      tagName: 'BUTTON',
+      attrs: { 'aria-label': 'More options for Base UI Chat', 'aria-haspopup': 'menu', 'aria-expanded': 'false' },
+      onClick: () => { if (!rowMenu.parentElement) bodyEl.appendChild(rowMenu); }
+    });
+    const chatRow = makeDomNode({
+      tagName: 'LI',
+      className: 'sb-row',
+      children: [makeDomNode({ tagName: 'A', href: targetPath, innerText: 'Base UI Chat' }), dotsBtn]
+    });
+    const agUl = makeDomNode({ tagName: 'UL', children: [] });
+    const agSection = makeDomNode({ tagName: 'SECTION', attrs: { 'data-group-label': 'Antigravity' }, children: [agUl] });
+    const ungroupedSection = makeDomNode({ tagName: 'SECTION', attrs: { 'data-group-label': 'Ungrouped' }, children: [makeDomNode({ tagName: 'UL', children: [chatRow] })] });
+    const navEl = makeDomNode({ tagName: 'NAV', children: [ungroupedSection] });
+    const bodyEl = makeDomNode({ tagName: 'BODY', children: [navEl] });
+    const doc = {
+      body: bodyEl,
+      head: makeDomNode({ tagName: 'HEAD' }),
+      getElementById: (id) => bodyEl.querySelector(`#${id}`),
+      querySelector: (s) => bodyEl.querySelector(s),
+      querySelectorAll: (s) => bodyEl.querySelectorAll(s),
+      createElement: (tag) => makeDomNode({ tagName: tag.toUpperCase() }),
+      dispatchEvent() {},
+      addEventListener() {}
+    };
+
+    const { ctx, code } = loadContentVm(doc, { urlPath: targetPath });
+    assert.ok(code.includes('alreadyFreshIncognito'), 'executeConsultation must preserve pre-opened /new?incognito=true when forceNewChat=true');
+    const res = await ctx.ensureChatInAntigravityGroup('Antigravity');
+    assert.strictEqual(clickedAddProject, false);
+    assert.strictEqual(modalSubmitted, true);
+    assert.strictEqual(inputEl.value, 'Antigravity');
+    assert.strictEqual(res.success, true);
   });
 });

@@ -21,7 +21,8 @@ import {
   buildClaudeResumePayload,
   compileClaudeConversationFast,
   mergePrecompiledWithDelta,
-  computeConversationFingerprint
+  computeConversationFingerprint,
+  auditHandoffFidelity
 } from '../core/claude-continuity.js';
 import { WebSocketHub } from './ws-hub.js';
 
@@ -1466,11 +1467,16 @@ export class RemoteMCPServer {
                 pendingPrompt: normalized.pendingPrompt,
                 attachmentHints: normalized.attachmentHints
               });
+              const audit = auditHandoffFidelity({
+                raw: normalized,
+                handoffText: compiledSummary
+              });
 
               sendJson(200, {
                 ok: true,
                 source,
                 ...resumePayload,
+                audit,
                 stats: {
                   turns: normalized.turns.length,
                   artifacts: normalized.artifacts.length,

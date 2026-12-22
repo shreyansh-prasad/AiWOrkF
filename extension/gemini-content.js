@@ -39,6 +39,7 @@ var GEMINI_SELECTORS = {
   modelPickerButton: [
     'button[data-test-id="bard-mode-menu-button"]',
     'bard-mode-switcher button',
+    'button[aria-label*="Open mode picker" i]',
     'button[aria-label*="Switch model" i]',
     'button[aria-label*="model" i]',
     '.logo-pill-btn'
@@ -49,6 +50,8 @@ var GEMINI_SELECTORS = {
     '.cdk-overlay-container [role="option"]',
     '.cdk-overlay-pane button',
     '.cdk-overlay-pane [role="button"]',
+    '[role="menu"] [role="menuitemradio"]',
+    '[role="menuitemradio"]',
     '[role="menuitem"]',
     '[role="option"]'
   ],
@@ -90,13 +93,24 @@ function isExactNeonLabel(rawText, targetModel = 'Neon') {
   const compactFirst = firstLine.replace(/\s+/g, '');
   const combinedTwo = lines.length >= 2 ? `${lines[0]} ${lines[1]}`.toLowerCase() : firstLine;
   const target = targetModel.toLowerCase();
-  if (firstLine === target || (target === 'neon' && (firstLine === 'gemini neon' || combinedTwo === 'gemini neon' || compactFirst === 'geminineon'))) {
+  const normalizedAll = lines.join(' ').toLowerCase();
+  const modePickerMatch = normalizedAll.match(/^open\s+mode\s+picker,\s*currently\s+(.+)$/);
+  const effectiveLabel = modePickerMatch ? modePickerMatch[1].trim() : '';
+  if (firstLine === target || (target === 'neon' && (
+    firstLine === 'gemini neon' ||
+    combinedTwo === 'gemini neon' ||
+    compactFirst === 'geminineon' ||
+    effectiveLabel === 'neon' ||
+    effectiveLabel === 'gemini neon' ||
+    /^(?:selected\s+)?deeper\s+analysis\s+(?:gemini\s+)?neon$/.test(normalizedAll)
+  ))) {
     return true;
   }
   if (target === 'fast' && (
     ['gemini fast', 'flash', 'gemini flash', '2.5 flash', 'gemini 2.5 flash'].includes(firstLine) ||
     ['gemini fast', 'gemini flash'].includes(combinedTwo) ||
-    ['geminifast', 'geminiflash'].includes(compactFirst)
+    ['geminifast', 'geminiflash'].includes(compactFirst) ||
+    ['fast', 'gemini fast', 'flash', 'gemini flash'].includes(effectiveLabel)
   )) {
     return true;
   }
@@ -355,18 +369,26 @@ async function selectGeminiModel(targetModel = 'Neon', opts = {}) {
   const initialLabel = (pickerBtn.innerText || pickerBtn.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
   remoteTrace(`Picker button text: "${initialLabel}"`);
 
-  if (isExactNeonLabel(pickerBtn.innerText || pickerBtn.getAttribute('aria-label') || '', targetModel)) {
+  const matchesElementModel = (el, model) => {
+    if (!el) return false;
+    return (
+      isExactNeonLabel(el.innerText || '', model) ||
+      isExactNeonLabel(el.getAttribute('aria-label') || '', model)
+    );
+  };
+
+  if (matchesElementModel(pickerBtn, targetModel)) {
     console.log(`[AI Brain Bridge] [Gemini] "${targetModel}" is already active.`);
     return { success: true, alreadyActive: true };
   }
 
-  // Brief settle on cold page hydration before opening Angular cdk-overlay menu
+  // Brief settle on cold page hydration before opening menu
   await sleep(350);
 
   const findOption = () => {
     for (const sel of GEMINI_SELECTORS.modelOptions) {
       const items = Array.from(document.querySelectorAll(sel));
-      const match = items.find(el => isElementVisible(el) && isExactNeonLabel(el.innerText || el.getAttribute('aria-label') || '', targetModel));
+      const match = items.find(el => isElementVisible(el) && matchesElementModel(el, targetModel));
       if (match) return match;
     }
     return null;
@@ -435,7 +457,7 @@ async function selectGeminiModel(targetModel = 'Neon', opts = {}) {
   // Re-verify picker label switched cleanly to targetModel
   const afterBtn = findGeminiModelPicker();
   const afterText = afterBtn ? (afterBtn.innerText || afterBtn.getAttribute('aria-label') || '') : '';
-  if (!isExactNeonLabel(afterText, targetModel)) {
+  if (!matchesElementModel(afterBtn, targetModel)) {
     return {
       success: false,
       modelNotFound: true,

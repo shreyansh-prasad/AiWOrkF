@@ -13,7 +13,10 @@ test('Slice 3: ClaudeSwitch Auto-Failover & Deterministic SSE Completion', async
     assert.ok(msgSrc.includes('BRAIN_ACCOUNT_SUMMARY'), 'messages.ts must declare BRAIN_ACCOUNT_SUMMARY');
     assert.ok(msgSrc.includes('BRAIN_ROTATE_ACCOUNT'), 'messages.ts must declare BRAIN_ROTATE_ACCOUNT');
     assert.ok(bgSrc.includes('BRAIN_ROTATE_ACCOUNT') && bgSrc.includes('swapCookies'), 'background.ts must implement BRAIN_ROTATE_ACCOUNT using swapCookies');
+    assert.ok(bgSrc.includes('rotateAccountWithVerification') && bgSrc.includes('shouldAcceptCookieRefresh'), 'background.ts must guard REFRESH_COOKIES and verify rotations');
+    assert.ok(bgSrc.includes('cs_brain_exhausted') && bgSrc.includes('enqueueRotation'), 'background.ts must persist exhausted accounts and serialize rotations');
     assert.ok(contentSrc.includes('CS_BRAIN_REQUEST') && contentSrc.includes("origin === 'https://claude.ai'"), 'content/index.ts must enforce https://claude.ai origin check');
+    assert.ok(contentSrc.includes('requestId'), 'content/index.ts must forward requestId for timeout reconciliation');
   });
 
   await t.test('2. extension/content.js removes button:has(svg rect) infinite-loop trap and detects SSE + length errors', () => {

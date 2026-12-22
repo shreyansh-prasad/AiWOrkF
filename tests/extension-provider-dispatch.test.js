@@ -38,6 +38,7 @@ test('Slice 3: Multi-Provider Extension Manifest & Background Dispatcher', async
         lastError: null
       },
       tabs: {
+        onUpdated: { addListener(fn) { setTimeout(() => fn(501, { status: 'complete' }), 5); }, removeListener() {} },
         async query(q) {
           if (q.url && q.url.includes('gemini.google.com')) return [{ id: 777, url: 'https://gemini.google.com/app', discarded: false }];
           return [{ id: 111, url: 'https://claude.ai/new', discarded: false }];
@@ -124,6 +125,7 @@ test('Slice 3: Multi-Provider Extension Manifest & Background Dispatcher', async
         lastError: null
       },
       tabs: {
+        onUpdated: { addListener(fn) { setTimeout(() => fn(501, { status: 'complete' }), 5); }, removeListener() {} },
         async query(q) {
           if (q.url && q.url.includes('gemini.google.com')) return [{ id: 777, url: 'https://gemini.google.com/app', discarded: false }];
           return [{ id: 111, url: 'https://claude.ai/new', discarded: false }];
@@ -556,5 +558,120 @@ test('Slice 3: Multi-Provider Extension Manifest & Background Dispatcher', async
       delete context.MouseEvent;
       delete context.DataTransfer;
     }
+  });
+
+  await t.test('Claude ephemeral consultations route directly to /new?incognito=true and persistent consultations exit incognito cleanly', async () => {
+    const bgCode = fs.readFileSync(path.resolve('extension/background.js'), 'utf8');
+    const createdUrls = [];
+    const updatedUrls = [];
+    const sentMessages = [];
+    let currentClaudeUrl = 'https://claude.ai/new';
+
+    const chromeMock = {
+      action: { setBadgeText() {}, setBadgeBackgroundColor() {} },
+      storage: {
+        local: { get(_k, cb) { cb && cb({ autoEnabled: true, userModelPreference: 'auto', isolateTabs: false }); }, set() {} },
+        onChanged: { addListener() {} }
+      },
+      alarms: { create() {}, onAlarm: { addListener() {} } },
+      runtime: { onConnect: { addListener() {} }, onStartup: { addListener() {} }, onInstalled: { addListener() {} }, onMessage: { addListener() {} }, lastError: null },
+      tabs: {
+        onUpdated: { addListener(fn) { setTimeout(() => fn(501, { status: 'complete' }), 5); }, removeListener() {} },
+        async query(q) {
+          if (q.url && q.url.includes('claude.ai')) return [{ id: 501, url: currentClaudeUrl, discarded: false }];
+          return [];
+        },
+        async update(id, props) {
+          if (props.url) {
+            currentClaudeUrl = props.url;
+            updatedUrls.push(props.url);
+          }
+          return { id, url: currentClaudeUrl };
+        },
+        async create(props) { createdUrls.push(props.url); return { id: 502, ...props }; },
+        async reload() {},
+        sendMessage(tabId, msg, cb) {
+          sentMessages.push({ tabId, msg });
+          if (msg.type === 'PING') return cb ? cb({ alive: true }) : Promise.resolve({ alive: true });
+          if (msg.type === 'EXECUTE_CONSULTATION') {
+            const res = { success: true, responseText: 'OK', chatUrl: currentClaudeUrl };
+            return cb ? cb(res) : Promise.resolve(res);
+          }
+          if (msg.type === 'CLEANUP_EPHEMERAL') {
+            const res = { ok: true, deleted: true };
+            return cb ? cb(res) : Promise.resolve(res);
+          }
+          return cb ? cb({}) : Promise.resolve({});
+        }
+      },
+      scripting: { async executeScript() { return [{ result: true }]; } }
+    };
+
+    const context = vm.createContext({
+      chrome: chromeMock,
+      console: { log() {}, warn() {}, error() {} },
+      fetch: async () => ({ ok: true, json: async () => ({ success: true }) }),
+      WebSocket: class FakeWS { constructor() { this.readyState = 3; } close() {} },
+      setInterval: () => 1,
+      clearInterval: () => {},
+      setTimeout,
+      clearTimeout,
+      Map,
+      Set,
+      JSON,
+      Date,
+      Promise
+    });
+
+    vm.runInContext(bgCode, context);
+
+    // Ephemeral one-off -> opens /new?incognito=true directly
+    await context.handleConsultation({
+      id: 'c_claude_ephem',
+      provider: 'claude',
+      title: 'One-off',
+      question: 'Check quick fact',
+      ephemeral: true,
+      forceNewChat: true
+    });
+    assert.ok(
+      updatedUrls.includes('https://claude.ai/new?incognito=true') || createdUrls.includes('https://claude.ai/new?incognito=true'),
+      `Expected navigation to https://claude.ai/new?incognito=true, saw updates=${JSON.stringify(updatedUrls)} creates=${JSON.stringify(createdUrls)}`
+    );
+
+    // Subsequent persistent chat -> leaves ?incognito=true back to https://claude.ai/new
+    updatedUrls.length = 0;
+    currentClaudeUrl = 'https://claude.ai/new?incognito=true';
+    await context.handleConsultation({
+      id: 'c_claude_persist',
+      provider: 'claude',
+      title: 'Repo Work',
+      question: 'Inspect src/core',
+      ephemeral: false,
+      forceNewChat: true
+    });
+    assert.ok(
+      updatedUrls.includes('https://claude.ai/new'),
+      `Expected leaving incognito back to https://claude.ai/new, saw updates=${JSON.stringify(updatedUrls)}`
+    );
+
+    // Discarded worker tab on old /chat/ must reload AND transition to /new?incognito=true for ephemeral prompt
+    updatedUrls.length = 0;
+    let reloaded = false;
+    chromeMock.tabs.query = async (q) => (q.url && q.url.includes('claude.ai'))
+      ? [{ id: 501, url: 'https://claude.ai/chat/stale-discarded', discarded: true }]
+      : [];
+    chromeMock.tabs.reload = async () => { reloaded = true; };
+    chromeMock.tabs.get = async (id) => ({ id, url: updatedUrls.at(-1) || 'https://claude.ai/chat/stale-discarded', discarded: false, status: 'complete' });
+    await context.handleConsultation({
+      id: 'c_claude_discarded_ephem',
+      provider: 'claude',
+      title: 'Discarded Ephemeral',
+      question: 'Quick question',
+      ephemeral: true,
+      forceNewChat: true
+    });
+    assert.strictEqual(reloaded, true, 'Discarded worker tab must reload');
+    assert.ok(updatedUrls.includes('https://claude.ai/new?incognito=true'), 'Discarded worker tab must still route to /new?incognito=true');
   });
 });

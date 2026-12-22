@@ -40,10 +40,19 @@ test('Slice 4: Gemini Content Script Logic (Neon Matcher, Hybrid Payload, Text E
     assert.strictEqual(context.isExactNeonLabel('Gemini\nNeon'), true);
     assert.strictEqual(context.isExactNeonLabel('  neon  '), true);
     assert.strictEqual(context.isExactNeonLabel('Neon\n1M context & coding'), true);
+    assert.strictEqual(context.isExactNeonLabel('Open mode picker, currently Neon'), true);
+    assert.strictEqual(context.isExactNeonLabel('Selected Deeper analysis Neon'), true);
+    assert.strictEqual(context.isExactNeonLabel('Deeper analysis\nNeon'), true);
+    assert.strictEqual(context.isExactNeonLabel('Open mode picker, currently Auto'), false);
+    assert.strictEqual(context.isExactNeonLabel('Auto Adapts to your needs'), false);
+    assert.strictEqual(context.isExactNeonLabel('Everyday help Helium New'), false);
+    assert.strictEqual(context.isExactNeonLabel('Code and complex work Carbon'), false);
     assert.strictEqual(context.isExactNeonLabel('Gemini Flash'), false);
     assert.strictEqual(context.isExactNeonLabel('Gemini\nFlash'), false);
     assert.strictEqual(context.isExactNeonLabel('Thinking'), false);
     assert.strictEqual(context.isExactNeonLabel('Neon Pro Legacy'), false);
+    assert.ok(context.GEMINI_SELECTORS.modelOptions.includes('[role="menuitemradio"]'), 'Inline menuitemradio options must be queried outside cdk-overlay-container');
+    assert.ok(context.GEMINI_SELECTORS.modelPickerButton.includes('button[aria-label*="Open mode picker" i]'), 'Open mode picker aria-label fallback must be present');
   });
 
   await t.test('3. Response extractor ignores thinking blocks & extracts clean final text', () => {

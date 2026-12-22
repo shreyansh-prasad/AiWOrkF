@@ -699,10 +699,12 @@ const PROVIDER_CONFIG = {
   claude: {
     urlMatch: '*://claude.ai/*',
     newUrl: 'https://claude.ai/new',
+    incognitoUrl: 'https://claude.ai/new?incognito=true',
     baseUrl: 'https://claude.ai/',
     scriptFile: 'content.js',
     agentName: 'claude_chrome_extension',
-    isNewUrl: (url) => !!url && (url.endsWith('/new') || url.includes('/incognito'))
+    isNewUrl: (url) => !!url && (/\/new(?:\?|$)/i.test(url) || url.includes('/incognito')),
+    isIncognitoUrl: (url) => !!url && /[?&]incognito(?:=|$)/i.test(url)
   },
   gemini: {
     urlMatch: '*://gemini.google.com/*',
@@ -743,10 +745,20 @@ async function handleConsultation(consultation) {
     consultation.leaseToken = leaseToken;
 
     const isContinue = !!(consultation.continueChat || (consultation.contextSnapshot && consultation.contextSnapshot.continueChat));
+    const isEphemeralConsult = Boolean(
+      consultation.ephemeral
+      || (consultation.contextSnapshot && consultation.contextSnapshot.ephemeral)
+      || isSmokeTestConsultation(consultation)
+    );
+    const isSensitiveConsult = Boolean(
+      consultation.sensitive
+      || (consultation.contextSnapshot && consultation.contextSnapshot.sensitive)
+    );
+    const wantIncognito = Boolean(!isContinue && (isEphemeralConsult || isSensitiveConsult) && cfg.incognitoUrl);
     const targetChatUrl = consultation.chatUrl || (consultation.contextSnapshot && consultation.contextSnapshot.chatUrl) || null;
-    remoteBgTrace(`[${provider}] Claimed ${consultation.id} (lease=${leaseToken}, continue=${isContinue})`);
+    remoteBgTrace(`[${provider}] Claimed ${consultation.id} (lease=${leaseToken}, continue=${isContinue}, incognito=${wantIncognito})`);
 
-    const providerTab = await getOrOpenProviderTab(provider, !isContinue, targetChatUrl);
+    const providerTab = await getOrOpenProviderTab(provider, !isContinue, targetChatUrl, wantIncognito);
     if (!providerTab || !providerTab.id) {
       remoteBgTrace(`[${provider}] No provider tab found or created`);
       updateBadge('WAIT', '#f59e0b');
@@ -846,10 +858,6 @@ async function handleConsultation(consultation) {
     const noRetry = isSmokeTestConsultation(consultation)
       || consultation.retries === 0
       || (consultation.contextSnapshot && consultation.contextSnapshot.retries === 0);
-    const isEphemeralConsult = Boolean(
-      consultation.ephemeral
-      || (consultation.contextSnapshot && consultation.contextSnapshot.ephemeral)
-    );
     while (isRetryableTransient(result)) {
       const wasStall = /stream stalled/i.test(result.error || '');
       const allowedRetries = noRetry ? 0 : 1;
@@ -861,7 +869,7 @@ async function handleConsultation(consultation) {
         && !result.cleanedDeadChat
         && (isContinue || (!isEphemeralConsult && !cfg.isNewUrl(existingUrl)))
       );
-      const retryUrl = canRetryInPlace ? existingUrl : cfg.newUrl;
+      const retryUrl = canRetryInPlace ? existingUrl : ((wantIncognito && cfg.incognitoUrl) ? cfg.incognitoUrl : cfg.newUrl);
       const retryWaitMs = canRetryInPlace ? 7000 : 6000;
       remoteBgTrace(`[${provider}] Transient server error (${result.error}); waiting ${retryWaitMs}ms for retry #${serverRetries} (inPlace=${canRetryInPlace}, ${retryUrl})`);
       await new Promise(r => setTimeout(r, retryWaitMs));
@@ -923,8 +931,9 @@ async function handleConsultation(consultation) {
       }
       if (nextLabel) visitedLabels.add(nextLabel);
       rotationCount++;
-      console.log(`[AI Brain Bridge] [${provider}] rotated account ("${nextLabel || 'backup'}") [#${rotationCount}]. Reloading ${cfg.newUrl} and retrying...`);
-      await chrome.tabs.update(providerTab.id, { url: cfg.newUrl });
+      const rotateUrl = (wantIncognito && cfg.incognitoUrl) ? cfg.incognitoUrl : cfg.newUrl;
+      console.log(`[AI Brain Bridge] [${provider}] rotated account ("${nextLabel || 'backup'}") [#${rotationCount}]. Reloading ${rotateUrl} and retrying...`);
+      await chrome.tabs.update(providerTab.id, { url: rotateUrl });
       await waitForTabComplete(providerTab.id);
       for (let p = 0; p < 15; p++) {
         try {
@@ -971,9 +980,14 @@ async function handleConsultation(consultation) {
       });
 
       const shouldCleanupEphemeral = Boolean(consultation.ephemeral === true || isSmokeTestConsultation(consultation));
+      const fallbackGroup = Boolean(shouldCleanupEphemeral && !isSensitiveConsult && result?.chatUrl && /\/chat\//.test(result.chatUrl));
       if (shouldCleanupEphemeral && respondRes && respondRes.success !== false && !respondRes.deferCleanup) {
         remoteBgTrace(`[${provider}] Cleaning up ephemeral chat tab ${providerTab.id}`);
-        sendTabMessageSafe(providerTab.id, { type: 'CLEANUP_EPHEMERAL', chatUrl: result.chatUrl }, 3000).catch(() => {});
+        await sendTabMessageSafe(providerTab.id, {
+          type: 'CLEANUP_EPHEMERAL',
+          chatUrl: result.chatUrl,
+          fallbackGroup
+        }, 8000).catch(() => {});
       }
 
       if (!anyLaneBusy()) {
@@ -1109,25 +1123,40 @@ async function withTimeout(promise, ms, label) {
   }
 }
 
-async function getOrOpenProviderTab(provider = 'claude', forceNew = true, targetChatUrl = null) {
+async function getOrOpenProviderTab(provider = 'claude', forceNew = true, targetChatUrl = null, wantIncognito = false) {
   const norm = normalizeProvider(provider);
   const cfg = PROVIDER_CONFIG[norm] || PROVIDER_CONFIG.claude;
+  const desiredNewUrl = (wantIncognito && cfg.incognitoUrl) ? cfg.incognitoUrl : cfg.newUrl;
   const canIsolateWindow = isolateTabs && chrome.windows && typeof chrome.windows.create === 'function';
 
   // Helper: sync a resolved worker tab to its requested URL cleanly
   const syncTabNavigation = async (tab) => {
     if (!tab || tab.id == null) return tab;
+    const needsIncognitoToggle = Boolean(
+      forceNew && cfg.isIncognitoUrl && (
+        (wantIncognito && !cfg.isIncognitoUrl(tab.url))
+        || (!wantIncognito && cfg.isIncognitoUrl(tab.url))
+      )
+    );
     if (tab.discarded) {
       remoteBgTrace(`[${norm}] Reloading discarded worker tab ${tab.id}`);
       await withTimeout(chrome.tabs.reload(tab.id), 5000, 'tabs.reload');
       await waitForTabComplete(tab.id);
-    } else if (targetChatUrl && tab.url !== targetChatUrl && !tab.url.startsWith(targetChatUrl)) {
+      tab = await withTimeout(chrome.tabs.get ? chrome.tabs.get(tab.id) : Promise.resolve(tab), 3000, 'tabs.get').catch(() => tab);
+    }
+    const postReloadToggle = Boolean(
+      forceNew && cfg.isIncognitoUrl && (
+        (wantIncognito && !cfg.isIncognitoUrl(tab.url))
+        || (!wantIncognito && cfg.isIncognitoUrl(tab.url))
+      )
+    );
+    if (targetChatUrl && tab.url !== targetChatUrl && !tab.url.startsWith(targetChatUrl)) {
       remoteBgTrace(`[${norm}] Navigating worker tab ${tab.id} to thread URL: ${targetChatUrl}`);
       await withTimeout(chrome.tabs.update(tab.id, { url: targetChatUrl }), 5000, 'tabs.update(thread)');
       await waitForTabComplete(tab.id);
-    } else if (forceNew && !cfg.isNewUrl(tab.url)) {
-      remoteBgTrace(`[${norm}] Navigating worker tab ${tab.id} from ${tab.url} to fresh chat: ${cfg.newUrl}`);
-      await withTimeout(chrome.tabs.update(tab.id, { url: cfg.newUrl }), 5000, 'tabs.update(new)');
+    } else if (forceNew && (!cfg.isNewUrl(tab.url) || needsIncognitoToggle || postReloadToggle)) {
+      remoteBgTrace(`[${norm}] Navigating worker tab ${tab.id} from ${tab.url} to ${wantIncognito ? 'incognito' : 'fresh'} chat: ${desiredNewUrl}`);
+      await withTimeout(chrome.tabs.update(tab.id, { url: desiredNewUrl }), 5000, 'tabs.update(new)');
       await waitForTabComplete(tab.id);
       return await withTimeout(chrome.tabs.get ? chrome.tabs.get(tab.id) : Promise.resolve(tab), 3000, 'tabs.get').catch(() => tab);
     }
@@ -1162,7 +1191,7 @@ async function getOrOpenProviderTab(provider = 'claude', forceNew = true, target
       saveWorkerState();
     }
 
-    const url = targetChatUrl || (forceNew ? cfg.newUrl : cfg.baseUrl);
+    const url = targetChatUrl || (forceNew ? desiredNewUrl : cfg.baseUrl);
     if (workerWindowId != null) {
       remoteBgTrace(`[${norm}] Opening background worker tab in AI Brain window ${workerWindowId}: ${url}`);
       const tab = await withTimeout(
@@ -1316,6 +1345,10 @@ async function injectDraftIntoPersonalTab({ provider = 'gemini', text = '' } = {
 
 function waitForTabComplete(tabId, timeoutMs = 15000) {
   return new Promise((resolve) => {
+    if (!chrome.tabs || !chrome.tabs.onUpdated) {
+      setTimeout(resolve, 50);
+      return;
+    }
     let resolved = false;
     const finish = () => {
       if (resolved) return;
@@ -1491,7 +1524,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       try {
         const isInstant = msg.instant !== false;
         const ctrl = new AbortController();
-        const timer = setTimeout(() => ctrl.abort(), isInstant ? 3500 : 180000);
+        const timer = setTimeout(() => ctrl.abort(), isInstant ? 700 : 180000);
         const res = await fetch(`${BRAIN_API_BASE}/api/claude-continue`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -1571,8 +1604,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ msg: msg.msg })
-    }).catch(() => {});
-    sendResponse({ ok: true });
+    })
+      .then(() => sendResponse({ ok: true }))
+      .catch(() => sendResponse({ ok: false }));
+    return true;
   } else if (msg.type === 'ACTIVATE_WORKER_TAB') {
     const tabId = sender?.tab?.id;
     const isOwned = tabId != null && (workerTabIds.gemini === tabId || workerTabIds.claude === tabId);
@@ -1708,12 +1743,15 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
               } catch {}
 
               let pasted = false;
+              let method = 'inline_paste';
               try {
                 dt.setData('text/plain', cleanPayload);
-                ed.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+                const pasteEv = new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true });
+                ed.dispatchEvent(pasteEv);
                 const afterPasteLen = (ed.innerText || '').replace(/[\u200B-\u200D\uFEFF]/g, '').trim().length;
                 if (afterPasteLen >= Math.min(cleanPayload.length, 16)) {
                   pasted = true;
+                  method = 'inline_paste';
                 }
               } catch {}
 
@@ -1728,11 +1766,24 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
                   const afterExecLen = (ed.innerText || '').replace(/[\u200B-\u200D\uFEFF]/g, '').trim().length;
                   if (afterExecLen >= Math.min(cleanPayload.length, 16)) {
                     pasted = true;
+                    method = 'inline_exec';
                   }
                 } catch {}
               }
 
               if (!pasted) {
+                try {
+                  const pmView = ed.pmViewDesc?.view || ed.closest?.('.ProseMirror')?.pmViewDesc?.view || null;
+                  if (pmView && pmView.state && pmView.state.tr && typeof pmView.dispatch === 'function') {
+                    pmView.dispatch(pmView.state.tr.insertText(cleanPayload, 0, pmView.state.doc.content.size));
+                    pasted = true;
+                    method = 'inline_pm_view';
+                  }
+                } catch {}
+              }
+
+              if (!pasted) {
+                method = 'inline_fragment_unverified';
                 while (ed.firstChild) ed.removeChild(ed.firstChild);
                 const frag = document.createDocumentFragment();
                 const lines = cleanPayload.split(/\r?\n/);
@@ -1768,20 +1819,24 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
               } catch {}
               ed.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertFromPaste', data: cleanPayload.slice(-32) }));
               ed.dispatchEvent(new Event('change', { bubbles: true }));
+              const finalEdLen = (ed.innerText || '').replace(/[\u200B-\u200D\uFEFF]/g, '').trim().length;
               return {
-                ok: true,
-                method: pasted ? 'inline_paste' : 'inline_fragment',
-                edLen: (ed.innerText || '').replace(/[\u200B-\u200D\uFEFF]/g, '').trim().length
+                ok: finalEdLen > 0,
+                method,
+                edLen: finalEdLen
               };
             }
             return { ok: false, error: 'no_editor' };
           }
           dt.items.add(new File([payloadText], fileName, { type: 'text/plain' }));
-          const fileInput = document.querySelector('input[type="file"]:not([disabled])');
+          const fileInputs = Array.from(document.querySelectorAll('input[type="file"]:not([disabled])'));
+          const fileInput = fileInputs.find((inp) => {
+            const acc = String(inp.getAttribute('accept') || '').toLowerCase();
+            return !acc || acc.includes('.md') || acc.includes('.txt') || acc.includes('text/') || acc.includes('*/*');
+          }) || fileInputs[0] || null;
           if (preferFileInput && fileInput) {
             fileInput.files = dt.files;
             fileInput.dispatchEvent(new Event('change', { bubbles: true }));
-            fileInput.dispatchEvent(new Event('input', { bubbles: true }));
             return { ok: true, method: 'file_input' };
           }
           if (ed) {
