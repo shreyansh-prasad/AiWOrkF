@@ -853,7 +853,7 @@ test('Automatic NEW vs SAME Chat Lifecycle Policy', async (t) => {
       assert.strictEqual(jobs2[8].retries, 0, 'Smoke checks must set retries: 0');
 
       const bgCode = fs.readFileSync(path.resolve('extension/background.js'), 'utf-8');
-      assert.ok(bgCode.includes('const allowedRetries = noRetry ? 0 : 1;'), 'background.js must cap transient retries to 1 and 0 for noRetry');
+      assert.ok(bgCode.includes("const allowedRetries = noRetry ? 0 : (wasHydration ? 1 : (provider === 'gemini' ? 3 : 1));"), 'background.js must enforce 0 for noRetry, 1 for hydration/Claude, and up to 3 retries (4 attempts) for Gemini transient errors');
       assert.ok(bgCode.includes('retryInPlace: canRetryInPlace && !isContinue'), 'background.js must prefer in-place retry when chatUrl survived');
     } finally {
       ctrl2.abort();

@@ -363,6 +363,7 @@ try {
   const hits = retrieveRelevantEpisodes({
     query: 'Fix edit failure in "src/core/orchestrator.js" [stale: old-block]',
     files: ['src/core/orchestrator.js'],
+    workspace: 'C:/Projects/bk',
     limit: 3
   });
 

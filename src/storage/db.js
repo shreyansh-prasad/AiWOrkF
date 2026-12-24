@@ -18,12 +18,15 @@ let dbInstancePath = null;
  */
 export function initDatabase(dbPath = null) {
   const hasExplicitPath = dbPath !== null && dbPath !== undefined;
-  const resolvedTarget = hasExplicitPath
-    ? resolve(String(dbPath))
-    : (process.env.AI_BRAIN_DB_PATH ? resolve(process.env.AI_BRAIN_DB_PATH) : CANONICAL_DB_PATH);
+  const isMemoryDb = hasExplicitPath && String(dbPath).trim() === ':memory:';
+  const resolvedTarget = isMemoryDb
+    ? ':memory:'
+    : (hasExplicitPath
+      ? resolve(String(dbPath))
+      : (process.env.AI_BRAIN_DB_PATH ? resolve(process.env.AI_BRAIN_DB_PATH) : CANONICAL_DB_PATH));
 
   if (dbInstance) {
-    if (!hasExplicitPath || dbInstancePath === resolvedTarget) {
+    if (!hasExplicitPath || (!isMemoryDb && dbInstancePath === resolvedTarget)) {
       return dbInstance;
     }
     closeDatabase();
@@ -34,7 +37,9 @@ export function initDatabase(dbPath = null) {
 
   // Configure production settings (busy_timeout first so WAL lock contention waits safely)
   db.exec('PRAGMA busy_timeout = 5000;');
-  db.exec('PRAGMA journal_mode = WAL;');
+  if (!isMemoryDb) {
+    db.exec('PRAGMA journal_mode = WAL;');
+  }
   db.exec('PRAGMA foreign_keys = ON;');
   db.exec('PRAGMA synchronous = NORMAL;'); // Balance between safety and speed
   db.exec('PRAGMA cache_size = -20000;'); // 20MB in-memory page cache
@@ -116,6 +121,68 @@ export function initDatabase(dbPath = null) {
   db.exec('CREATE UNIQUE INDEX IF NOT EXISTS ux_chat_threads_active_key ON chat_threads(thread_key) WHERE status = \'ACTIVE\';');
   db.exec('CREATE INDEX IF NOT EXISTS ix_chat_threads_ws_lookup ON chat_threads(provider, workspace, role, status, scope_key, updated_at DESC);');
   db.exec("CREATE UNIQUE INDEX IF NOT EXISTS ux_chat_threads_lineage_head ON chat_threads(project_id, provider, COALESCE(role, 'author')) WHERE status = 'ACTIVE' AND project_id IS NOT NULL AND lineage_id IS NOT NULL;");
+
+  // Order-safe Mimir experience/failure memory migration (ALTER TABLE -> rebuild FTS5 -> indexes)
+  const epCols = new Set(db.prepare('PRAGMA table_info(error_episodes)').all().map(c => c.name));
+  const epAdditions = [
+    ['project_id', 'TEXT'],
+    ['git_remote', 'TEXT'],
+    ['outcome', "TEXT NOT NULL DEFAULT 'failure'"],
+    ['score', 'REAL NOT NULL DEFAULT 0.0'],
+    ['action', "TEXT NOT NULL DEFAULT ''"],
+    ['fixed_by', 'TEXT'],
+    ['signature', 'TEXT'],
+    ['source', "TEXT NOT NULL DEFAULT 'runtime'"],
+    ['call_key', 'TEXT'],
+    ['run_id', 'TEXT'],
+    ['superseded_by', 'INTEGER'],
+    ['repeat_count', 'INTEGER NOT NULL DEFAULT 1']
+  ];
+  for (const [col, def] of epAdditions) {
+    if (!epCols.has(col)) {
+      db.exec(`ALTER TABLE error_episodes ADD COLUMN ${col} ${def};`);
+    }
+  }
+  const ftsCols = new Set(db.prepare('PRAGMA table_info(episodes_fts)').all().map(c => c.name));
+  if (!ftsCols.has('action') || !ftsCols.has('fixed_by')) {
+    db.exec('BEGIN IMMEDIATE;');
+    try {
+      db.exec(`
+        DROP TRIGGER IF EXISTS episodes_ai;
+        DROP TRIGGER IF EXISTS episodes_ad;
+        DROP TRIGGER IF EXISTS episodes_au;
+        DROP TABLE IF EXISTS episodes_fts;
+        CREATE VIRTUAL TABLE episodes_fts USING fts5(
+          files_text, error_signature, root_cause, avoid_pattern, action, fixed_by,
+          content='error_episodes', content_rowid='id', tokenize='porter unicode61'
+        );
+        CREATE TRIGGER episodes_ai AFTER INSERT ON error_episodes BEGIN
+          INSERT INTO episodes_fts(rowid, files_text, error_signature, root_cause, avoid_pattern, action, fixed_by)
+          VALUES (new.id, new.files_text, new.error_signature, new.root_cause, new.avoid_pattern, COALESCE(new.action, ''), COALESCE(new.fixed_by, ''));
+        END;
+        CREATE TRIGGER episodes_ad AFTER DELETE ON error_episodes BEGIN
+          INSERT INTO episodes_fts(episodes_fts, rowid, files_text, error_signature, root_cause, avoid_pattern, action, fixed_by)
+          VALUES ('delete', old.id, old.files_text, old.error_signature, old.root_cause, old.avoid_pattern, COALESCE(old.action, ''), COALESCE(old.fixed_by, ''));
+        END;
+        CREATE TRIGGER episodes_au AFTER UPDATE ON error_episodes BEGIN
+          INSERT INTO episodes_fts(episodes_fts, rowid, files_text, error_signature, root_cause, avoid_pattern, action, fixed_by)
+          VALUES ('delete', old.id, old.files_text, old.error_signature, old.root_cause, old.avoid_pattern, COALESCE(old.action, ''), COALESCE(old.fixed_by, ''));
+          INSERT INTO episodes_fts(rowid, files_text, error_signature, root_cause, avoid_pattern, action, fixed_by)
+          VALUES (new.id, new.files_text, new.error_signature, new.root_cause, new.avoid_pattern, COALESCE(new.action, ''), COALESCE(new.fixed_by, ''));
+        END;
+        INSERT INTO episodes_fts(episodes_fts) VALUES('rebuild');
+      `);
+      db.exec('COMMIT;');
+    } catch (err) {
+      try { db.exec('ROLLBACK;'); } catch {}
+      throw err;
+    }
+  }
+  db.exec('CREATE INDEX IF NOT EXISTS idx_error_episodes_project ON error_episodes(project_id, outcome, created_at DESC);');
+  db.exec('CREATE INDEX IF NOT EXISTS idx_error_episodes_remote ON error_episodes(git_remote, outcome, created_at DESC);');
+  db.exec('CREATE INDEX IF NOT EXISTS idx_error_episodes_sig ON error_episodes(project_id, signature);');
+  db.exec('CREATE INDEX IF NOT EXISTS idx_error_episodes_run ON error_episodes(project_id, run_id);');
+  db.exec('CREATE UNIQUE INDEX IF NOT EXISTS ux_error_episodes_call_key ON error_episodes(call_key) WHERE call_key IS NOT NULL;');
 
   dbInstance = db;
   dbInstancePath = resolvedTarget;

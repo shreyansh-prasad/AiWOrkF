@@ -355,7 +355,7 @@ async function selectGeminiModel(targetModel = 'Neon', opts = {}) {
   const allowModelFallback = opts.allowModelFallback !== false;
   console.log(`[AI Brain Bridge] [Gemini] Checking model picker for strict "${targetModel}"...`);
   let pickerBtn = null;
-  const deadline = Date.now() + 15000;
+  const deadline = Date.now() + 20000;
   while (Date.now() < deadline) {
     pickerBtn = findGeminiModelPicker();
     if (pickerBtn) break;
@@ -363,6 +363,11 @@ async function selectGeminiModel(targetModel = 'Neon', opts = {}) {
   }
 
   if (!pickerBtn) {
+    const visBtns = Array.from(document.querySelectorAll('button, [role="button"]'))
+      .filter(isElementVisible)
+      .slice(0, 8)
+      .map(b => (b.getAttribute('aria-label') || b.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 40));
+    remoteTrace(`Model picker missing (readyState=${document.readyState}, visBtns=${JSON.stringify(visBtns)})`);
     return { success: false, modelNotFound: true, error: `ModelNotFound: Gemini model picker button not found (required: "${targetModel}")` };
   }
 
@@ -1108,15 +1113,16 @@ async function waitForGeminiResponse(initialCount, timeoutMs = 240000, expectedS
           try { pointerClick(answerNowBtn); answerNowBtn.click(); } catch {}
         }
       }
-      const partialStalled = lastText.length > 0 && !latestHasToolbar && (Date.now() - lastTextChangeAt) >= 55000 && elapsedMs >= 65000;
-      const fullThinkStalled = elapsedMs >= thinkBudgetMs + 60000 && (Date.now() - lastTextChangeAt) >= 90000 && lastText.length < 200;
+      const partialStalled = lastText.length > 0 && !latestHasToolbar && (Date.now() - lastTextChangeAt) >= 95000 && elapsedMs >= 110000;
+      const fullThinkStalled = elapsedMs >= thinkBudgetMs + 60000 && (Date.now() - lastTextChangeAt) >= 95000 && lastText.length < 200;
       if (stopBtn && !findAnswerNowBtn() && hasStarted && (partialStalled || fullThinkStalled)) {
-        remoteTrace(`Gemini Neon stream stalled (${Math.round(elapsedMs / 1000)}s elapsed, ${(Date.now() - lastTextChangeAt)}ms since progress, lastLen=${lastText.length}); failing cleanly.`);
+        const visState = (typeof document !== 'undefined' && document.visibilityState) ? document.visibilityState : 'unknown';
+        remoteTrace(`Gemini Neon stream stalled (${Math.round(elapsedMs / 1000)}s elapsed, vis=${visState}, ${(Date.now() - lastTextChangeAt)}ms since progress, lastLen=${lastText.length}); failing cleanly.`);
         return {
           success: false,
           transientError: true,
           errorClass: 'timeout',
-          error: `Gemini Neon stream stalled mid-response (${Math.round(elapsedMs / 1000)}s)`,
+          error: `Gemini Neon stream stalled mid-response (${Math.round(elapsedMs / 1000)}s, vis=${visState})`,
           responseText: lastText,
           initialCount,
           chatUrl: observedChatUrl || window.location.href

@@ -842,36 +842,51 @@ async function handleConsultation(consultation) {
     }
     remoteBgTrace(`[${provider}] Dispatch finished for ${consultation.id}: success=${!!(result && result.success)} error=${(result && result.error) || 'none'}`);
 
-    // Recover cleanly from server-side transient errors (max 1 retry; 0 retries for smoke/fan-out probes; prefer in-place retry when chatUrl survived)
+    // Recover cleanly from server-side transient errors & Gemini picker hydration misses.
+    // Gemini: up to 3 retries (4 total attempts) with 5s->10s->20s->30s backoff, bounded by 320s overall deadline (inside 600s lease).
+    // Fails fast (0 retries) on captcha_gated, auth_required, rate_limit, or invalid model options.
     const dispatchStartMs = Date.now();
     let serverRetries = 0;
+    const isHydrationMiss = (res) => Boolean(
+      provider === 'gemini' &&
+      res &&
+      res.modelNotFound &&
+      /picker button not found/i.test(res.error || '')
+    );
     const isRetryableTransient = (res) => Boolean(
       res &&
-      res.transientError &&
       !res.rotated &&
       !res.rateLimited &&
-      !res.modelNotFound &&
       res.errorClass !== 'captcha_gated' &&
       res.errorClass !== 'auth_required' &&
-      !/browser_send_failed|no_send_button|safety timeout/i.test(res.error || '')
+      !/browser_send_failed|no_send_button|safety timeout/i.test(res.error || '') &&
+      (
+        (res.transientError && !res.modelNotFound) ||
+        isHydrationMiss(res)
+      )
     );
     const noRetry = isSmokeTestConsultation(consultation)
       || consultation.retries === 0
       || (consultation.contextSnapshot && consultation.contextSnapshot.retries === 0);
     while (isRetryableTransient(result)) {
+      const wasHydration = isHydrationMiss(result);
       const wasStall = /stream stalled/i.test(result.error || '');
-      const allowedRetries = noRetry ? 0 : 1;
-      if (serverRetries >= allowedRetries || (Date.now() - dispatchStartMs) > 150000) break;
+      const allowedRetries = noRetry ? 0 : (wasHydration ? 1 : (provider === 'gemini' ? 3 : 1));
+      if (serverRetries >= allowedRetries || (Date.now() - dispatchStartMs) > 320000) break;
       serverRetries++;
+      const attemptId = `${consultation.id}:a${serverRetries}`;
       const existingUrl = result.chatUrl || targetChatUrl;
       const canRetryInPlace = Boolean(
-        existingUrl
-        && !result.cleanedDeadChat
-        && (isContinue || (!isEphemeralConsult && !cfg.isNewUrl(existingUrl)))
+        !wasHydration &&
+        existingUrl &&
+        !result.cleanedDeadChat &&
+        (isContinue || (!isEphemeralConsult && !cfg.isNewUrl(existingUrl)))
       );
       const retryUrl = canRetryInPlace ? existingUrl : ((wantIncognito && cfg.incognitoUrl) ? cfg.incognitoUrl : cfg.newUrl);
-      const retryWaitMs = canRetryInPlace ? 7000 : 6000;
-      remoteBgTrace(`[${provider}] Transient server error (${result.error}); waiting ${retryWaitMs}ms for retry #${serverRetries} (inPlace=${canRetryInPlace}, ${retryUrl})`);
+      const backoffTable = [5000, 10000, 20000, 30000];
+      const retryWaitMs = wasHydration ? 2500 : backoffTable[Math.min(serverRetries - 1, backoffTable.length - 1)];
+      const stage = (wasStall || canRetryInPlace) ? 'after_submit' : 'before_submit';
+      remoteBgTrace(`[${provider}] attempt=${serverRetries} stage=${stage} errClass=${result.errorClass || (wasHydration ? 'picker_hydration' : 'transient')} (${result.error}); waiting ${retryWaitMs}ms (inPlace=${canRetryInPlace}, ${retryUrl})`);
       await new Promise(r => setTimeout(r, retryWaitMs));
       if (providerTab.id != null && chrome.tabs && typeof chrome.tabs.update === 'function') {
         await chrome.tabs.update(providerTab.id, { url: retryUrl }).catch(() => {});
@@ -887,6 +902,7 @@ async function handleConsultation(consultation) {
         providerTab.id,
         {
           ...consultation,
+          attemptId,
           forceNewChat: !canRetryInPlace,
           continueChat: canRetryInPlace,
           retryInPlace: canRetryInPlace && !isContinue,
@@ -899,7 +915,7 @@ async function handleConsultation(consultation) {
       if (provider === 'gemini' && !(result && /browser_send_failed|no_send_button/i.test(result.error || '')) && !(result && result.modelNotFound)) {
         lane.lastCompletedAt = Date.now();
       }
-      remoteBgTrace(`[${provider}] Retry #${serverRetries} finished for ${consultation.id}: success=${!!(result && result.success)} error=${(result && result.error) || 'none'}`);
+      remoteBgTrace(`[${provider}] attempt=${serverRetries} finished for ${consultation.id}: success=${!!(result && result.success)} error=${(result && result.error) || 'none'}`);
     }
 
     let rotationCount = 0;

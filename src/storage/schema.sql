@@ -363,7 +363,7 @@ CREATE TABLE IF NOT EXISTS inbound_handoffs (
 
 CREATE INDEX IF NOT EXISTS idx_handoffs_workspace ON inbound_handoffs(target_workspace, status);
 
--- FTS5 Episodic Failure Memory: stores concrete failures so future runs avoid repeating them
+-- FTS5 Episodic Failure & Experience Memory (stores failures, fixes, outcomes; rebuilt idempotently in db.js/fts.js)
 CREATE TABLE IF NOT EXISTS error_episodes (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   workspace TEXT NOT NULL DEFAULT '',
@@ -372,6 +372,18 @@ CREATE TABLE IF NOT EXISTS error_episodes (
   error_signature TEXT NOT NULL,
   root_cause TEXT NOT NULL,
   avoid_pattern TEXT NOT NULL,
+  project_id TEXT,
+  git_remote TEXT,
+  outcome TEXT NOT NULL DEFAULT 'failure' CHECK(outcome IN ('success', 'failure', 'partial')),
+  score REAL NOT NULL DEFAULT 0.0,
+  action TEXT NOT NULL DEFAULT '',
+  fixed_by TEXT,
+  signature TEXT,
+  source TEXT NOT NULL DEFAULT 'runtime',
+  call_key TEXT,
+  run_id TEXT,
+  superseded_by INTEGER,
+  repeat_count INTEGER NOT NULL DEFAULT 1,
   created_at INTEGER NOT NULL DEFAULT (unixepoch())
 );
 
@@ -382,24 +394,26 @@ CREATE VIRTUAL TABLE IF NOT EXISTS episodes_fts USING fts5(
   error_signature,
   root_cause,
   avoid_pattern,
+  action,
+  fixed_by,
   content='error_episodes',
   content_rowid='id',
   tokenize='porter unicode61'
 );
 
 CREATE TRIGGER IF NOT EXISTS episodes_ai AFTER INSERT ON error_episodes BEGIN
-  INSERT INTO episodes_fts(rowid, files_text, error_signature, root_cause, avoid_pattern)
-  VALUES (new.id, new.files_text, new.error_signature, new.root_cause, new.avoid_pattern);
+  INSERT INTO episodes_fts(rowid, files_text, error_signature, root_cause, avoid_pattern, action, fixed_by)
+  VALUES (new.id, new.files_text, new.error_signature, new.root_cause, new.avoid_pattern, COALESCE(new.action, ''), COALESCE(new.fixed_by, ''));
 END;
 
 CREATE TRIGGER IF NOT EXISTS episodes_ad AFTER DELETE ON error_episodes BEGIN
-  INSERT INTO episodes_fts(episodes_fts, rowid, files_text, error_signature, root_cause, avoid_pattern)
-  VALUES ('delete', old.id, old.files_text, old.error_signature, old.root_cause, old.avoid_pattern);
+  INSERT INTO episodes_fts(episodes_fts, rowid, files_text, error_signature, root_cause, avoid_pattern, action, fixed_by)
+  VALUES ('delete', old.id, old.files_text, old.error_signature, old.root_cause, old.avoid_pattern, COALESCE(old.action, ''), COALESCE(old.fixed_by, ''));
 END;
 
 CREATE TRIGGER IF NOT EXISTS episodes_au AFTER UPDATE ON error_episodes BEGIN
-  INSERT INTO episodes_fts(episodes_fts, rowid, files_text, error_signature, root_cause, avoid_pattern)
-  VALUES ('delete', old.id, old.files_text, old.error_signature, old.root_cause, old.avoid_pattern);
-  INSERT INTO episodes_fts(rowid, files_text, error_signature, root_cause, avoid_pattern)
-  VALUES (new.id, new.files_text, new.error_signature, new.root_cause, new.avoid_pattern);
+  INSERT INTO episodes_fts(episodes_fts, rowid, files_text, error_signature, root_cause, avoid_pattern, action, fixed_by)
+  VALUES ('delete', old.id, old.files_text, old.error_signature, old.root_cause, old.avoid_pattern, COALESCE(old.action, ''), COALESCE(old.fixed_by, ''));
+  INSERT INTO episodes_fts(rowid, files_text, error_signature, root_cause, avoid_pattern, action, fixed_by)
+  VALUES (new.id, new.files_text, new.error_signature, new.root_cause, new.avoid_pattern, COALESCE(new.action, ''), COALESCE(new.fixed_by, ''));
 END;

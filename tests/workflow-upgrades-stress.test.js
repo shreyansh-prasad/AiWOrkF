@@ -112,6 +112,7 @@ test('Workflow Upgrades Stress Suite', async (t) => {
       const top3 = retrieveRelevantEpisodes({
         query: 'oauth callback failed',
         files: ['src/auth/oauth.js'],
+        workspace: tmpDir,
         limit: 3
       });
       const queryMs = Date.now() - t0;
@@ -133,7 +134,7 @@ test('Workflow Upgrades Stress Suite', async (t) => {
         undefined
       ];
       for (const bad of nastyInputs) {
-        const res = retrieveRelevantEpisodes({ query: bad, files: [bad], limit: 3 });
+        const res = retrieveRelevantEpisodes({ query: bad, files: [bad], workspace: tmpDir, limit: 3 });
         assert.ok(Array.isArray(res));
       }
     } finally {

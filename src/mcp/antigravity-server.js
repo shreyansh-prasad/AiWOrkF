@@ -5,7 +5,16 @@ import path from 'node:path';
 import { initDatabase, getDatabase } from '../storage/db.js';
 import * as stateMachines from '../core/state-machines.js';
 import { compileContext, formatContext } from '../core/context-compiler.js';
-import { searchTasks, searchNotes } from '../storage/fts.js';
+import {
+  searchTasks,
+  searchNotes,
+  recordExperience,
+  retrieveRelevantEpisodes,
+  recommendAction,
+  formatAttemptsForMcp
+} from '../storage/fts.js';
+import { readProjectIdentity } from '../storage/project-lineage.js';
+import { projectOf } from '../storage/failure-text.js';
 import { readNote, stageMemoryUpdate } from '../storage/vault.js';
 import { parseModelResult, validateAndApplyEdits, commitEditsToDisk } from '../core/edit-validator.js';
 import { compileRepairPrompt, compileClarificationReply } from '../core/prompt-compiler.js';
@@ -323,6 +332,51 @@ class AntigravityMCPServer {
             type: 'object',
             properties: {}
           }
+        },
+        {
+          name: 'brain.recall_experiences',
+          description: 'Recall past attempts (failures & fixes) for the active project in terse 1-line text. Requires projectId or workspaceRoot.',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              query: { type: 'string' },
+              projectId: { type: 'string' },
+              workspaceRoot: { type: 'string' },
+              outcome: { type: 'string' },
+              limit: { type: 'number' }
+            },
+            required: ['query']
+          }
+        },
+        {
+          name: 'brain.record_experience',
+          description: 'Save a tried action and outcome (success, failure, or partial) scoped to a project. Self-reports are recall-only (0 Beta weight).',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              projectId: { type: 'string' },
+              workspaceRoot: { type: 'string' },
+              task: { type: 'string' },
+              action: { type: 'string' },
+              outcome: { type: 'string' },
+              errorSignature: { type: 'string' },
+              fixedBy: { type: 'string' }
+            },
+            required: ['action']
+          }
+        },
+        {
+          name: 'brain.recommend_action',
+          description: 'Recommend best verifier-backed action for a task inside one project (never failure-only; 0 weight on backfill/MCP claims).',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              task: { type: 'string' },
+              projectId: { type: 'string' },
+              workspaceRoot: { type: 'string' }
+            },
+            required: ['task']
+          }
         }
       ]
     };
@@ -389,6 +443,15 @@ class AntigravityMCPServer {
 
         case 'brain.get_quota':
           return await this.getQuotaTool();
+
+        case 'brain.recall_experiences':
+          return await this.recallExperiencesTool(args);
+
+        case 'brain.record_experience':
+          return await this.recordExperienceTool(args);
+
+        case 'brain.recommend_action':
+          return await this.recommendActionTool(args);
         
         default:
           throw new Error(`Unknown tool: ${name}`);
@@ -937,6 +1000,73 @@ class AntigravityMCPServer {
     ];
     return {
       content: [{ type: 'text', text: lines.join('\n') }]
+    };
+  }
+
+  resolveExperienceScope(args = {}) {
+    const workspace = args.workspaceRoot || null;
+    const ident = workspace ? readProjectIdentity(workspace) : null;
+    const projectId = args.projectId || ident?.projectId || null;
+    const gitRemote = workspace ? projectOf(workspace) : null;
+    return { projectId, gitRemote, workspace };
+  }
+
+  async recallExperiencesTool(args = {}) {
+    const scope = this.resolveExperienceScope(args);
+    if (!scope.projectId && !scope.gitRemote && !scope.workspace) {
+      return { content: [{ type: 'text', text: 'projectId or workspaceRoot required (fail-closed).' }] };
+    }
+    const hits = retrieveRelevantEpisodes({
+      query: args.query || '',
+      projectId: scope.projectId,
+      gitRemote: scope.gitRemote,
+      workspace: scope.workspace,
+      outcome: args.outcome || null,
+      limit: Math.max(1, Math.min(10, Number(args.limit) || 3))
+    });
+    return { content: [{ type: 'text', text: formatAttemptsForMcp(hits) }] };
+  }
+
+  async recordExperienceTool(args = {}) {
+    const scope = this.resolveExperienceScope(args);
+    if (!scope.projectId && !scope.gitRemote && !scope.workspace) {
+      return { content: [{ type: 'text', text: 'projectId or workspaceRoot required (fail-closed).' }] };
+    }
+    const saved = recordExperience({
+      projectId: scope.projectId,
+      gitRemote: scope.gitRemote,
+      workspace: scope.workspace || '',
+      task: args.task || '',
+      action: args.action || '',
+      outcome: args.outcome || 'failure',
+      errorSignature: args.errorSignature || '',
+      fixedBy: args.fixedBy || null,
+      source: 'mcp'
+    });
+    return {
+      content: [{ type: 'text', text: saved ? `Recorded ${saved.outcome} (#${saved.id}, recall-only).` : 'Nothing recorded.' }]
+    };
+  }
+
+  async recommendActionTool(args = {}) {
+    const scope = this.resolveExperienceScope(args);
+    if (!scope.projectId && !scope.gitRemote && !scope.workspace) {
+      return { content: [{ type: 'text', text: 'projectId or workspaceRoot required (fail-closed).' }] };
+    }
+    const rec = recommendAction({
+      projectId: scope.projectId,
+      gitRemote: scope.gitRemote,
+      workspace: scope.workspace,
+      task: args.task || ''
+    });
+    if (!rec) {
+      return { content: [{ type: 'text', text: 'No verifier-backed experience yet.' }] };
+    }
+    return {
+      content: [{
+        type: 'text',
+        text: `confidence ${rec.confidence.toFixed(2)} (${rec.successCount} ok, ${rec.failureCount} fail, ${rec.partialCount} partial): ${rec.recommendedAction}`
+      }]
     };
   }
 

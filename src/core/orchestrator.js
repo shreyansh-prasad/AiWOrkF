@@ -13,10 +13,18 @@ import { packFullRepoForBudget } from './repo-explorer.js';
 import { routeEffort, routeNeonEffort, selectEscalationStep } from './effort-router.js';
 import { selectQuotaAwarePlan } from './quota-router.js';
 import { initDatabase } from '../storage/db.js';
-import { recordFailureEpisode, retrieveRelevantEpisodes } from '../storage/fts.js';
+import {
+  recordExperience,
+  recordFailureEpisode,
+  retrieveRelevantEpisodes,
+  lookupBySignature,
+  linkFixedByForRun
+} from '../storage/fts.js';
+import { errorLine, failureSignature, projectOf, scrub } from '../storage/failure-text.js';
 import {
   resolveProjectScope,
   assertProjectRoutingGuard,
+  readProjectIdentity,
   getActiveLineageHead,
   rotateProjectChatHead,
   bindProjectChatHead,
@@ -48,7 +56,10 @@ function appendEpisodicLessons(prompt, episodes) {
     const scope = Array.isArray(ep.files) && ep.files.length > 0
       ? sanitizeEpisodeText(ep.files.join(', ')).slice(0, 80)
       : 'general';
-    const advice = sanitizeEpisodeText(ep.avoidPattern || ep.rootCause || ep.errorSignature || '').slice(0, 180);
+    const adviceText = ep.fixedBy
+      ? `fixed by ${ep.fixedBy}`
+      : (ep.avoidPattern || ep.rootCause || ep.errorSignature || '');
+    const advice = sanitizeEpisodeText(scrub(adviceText)).slice(0, 180);
     return advice ? `- [${scope}] ${advice}` : '';
   }).filter(Boolean);
   if (lines.length === 0) return prompt;
@@ -70,17 +81,55 @@ function appendEpisodicLessons(prompt, episodes) {
   return `${prompt}\n\n${block}`;
 }
 
-function safeRecordFailure({ shouldRecord, repoRoot, touchedFiles, stepError, reason }) {
+function safeRecordFailure({ shouldRecord, repoRoot, projectId, gitRemote, touchedFiles, action, stepError, reason, runId, attempt = 0 }) {
   if (!shouldRecord) return;
   try {
-    const firstLine = String(stepError || '').split('\n')[0].trim().slice(0, 200);
-    if (!firstLine) return;
-    recordFailureEpisode({
+    const extracted = errorLine(stepError, { alwaysFallback: true }) || String(stepError || '').split('\n')[0].trim().slice(0, 200);
+    if (!extracted) return;
+    const sig = failureSignature('verify', action || 'edit', extracted);
+    recordExperience({
+      projectId: projectId || null,
+      gitRemote: gitRemote || null,
       workspace: repoRoot,
       files: [...touchedFiles],
-      errorSignature: firstLine,
-      rootCause: String(reason || firstLine).slice(0, 240),
-      avoidPattern: `Avoid repeating ${firstLine.slice(0, 140)}`
+      action: action || `verify:${[...touchedFiles].slice(0, 2).join(',')}`,
+      outcome: 'failure',
+      score: 0,
+      errorSignature: extracted,
+      rootCause: scrub(reason || extracted).slice(0, 240),
+      avoidPattern: `Avoid repeating ${extracted.slice(0, 140)}`,
+      signature: sig.key,
+      source: 'verifier',
+      callKey: runId ? `${runId}:f${attempt}` : null,
+      runId: runId || null
+    });
+  } catch {}
+}
+
+function safeRecordSuccess({ shouldRecord, repoRoot, projectId, gitRemote, touchedFiles, task, action, fixedBy, codeChanged, runId }) {
+  if (!shouldRecord) return;
+  try {
+    if (projectId && runId && codeChanged) {
+      linkFixedByForRun({
+        projectId,
+        runId,
+        fixedBy: fixedBy || action || `Updated ${[...touchedFiles].slice(0, 3).join(', ')}`,
+        codeChanged: true
+      });
+    }
+    recordExperience({
+      projectId: projectId || null,
+      gitRemote: gitRemote || null,
+      workspace: repoRoot,
+      files: [...touchedFiles],
+      task: scrub(task || '').slice(0, 180),
+      action: scrub(action || task || '').slice(0, 200),
+      outcome: 'success',
+      score: 1.0,
+      fixedBy: fixedBy || null,
+      source: 'verifier',
+      callKey: runId ? `${runId}:ok` : null,
+      runId: runId || null
     });
   } catch {}
 }
@@ -982,13 +1031,32 @@ export async function runTask(options = {}) {
   }
 
   if (!resumeConsultationId && options.useEpisodicMemory !== false) {
-    const episodes = retrieveRelevantEpisodes({
+    const readIdent = repoRoot ? readProjectIdentity(repoRoot) : null;
+    const epProjectId = lineageState?.projectId || readIdent?.projectId || null;
+    const epGitRemote = repoRoot ? projectOf(repoRoot) : null;
+    const shownIds = options.shownEpisodeIds instanceof Set ? options.shownEpisodeIds : null;
+    const sigHits = options.errorSignatureHint
+      ? lookupBySignature({ projectId: epProjectId, gitRemote: epGitRemote, workspace: repoRoot, signature: options.errorSignatureHint, limit: 2 })
+      : [];
+    const bm25Hits = retrieveRelevantEpisodes({
       query: effectiveGoal,
       files,
+      projectId: epProjectId,
+      gitRemote: epGitRemote,
+      workspace: repoRoot,
       limit: 3
     });
-    if (episodes.length > 0) {
-      compiledPrompt = appendEpisodicLessons(compiledPrompt, episodes);
+    const merged = [];
+    const seen = new Set();
+    for (const ep of [...sigHits, ...bm25Hits]) {
+      if (seen.has(ep.id) || (shownIds && shownIds.has(ep.id))) continue;
+      seen.add(ep.id);
+      merged.push(ep);
+      if (shownIds) shownIds.add(ep.id);
+      if (merged.length >= 3) break;
+    }
+    if (merged.length > 0) {
+      compiledPrompt = appendEpisodicLessons(compiledPrompt, merged);
     }
   }
 
@@ -1305,6 +1373,11 @@ export async function runTask(options = {}) {
   }
 
   const safeMaxRepairs = Math.max(0, Math.min(3, Number(maxRepairs ?? 3)));
+  const runId = options.runId || `run_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+  const epIdent = repoRoot ? readProjectIdentity(repoRoot) : null;
+  const epProjectId = lineageState?.projectId || epIdent?.projectId || null;
+  const epGitRemote = repoRoot ? projectOf(repoRoot) : null;
+  const shouldRecordEpisodes = Boolean(options.recordEpisodes ?? !askFn);
   let repairsUsed = 0;
   let prevErrorHash = null;
   let escalatedTo = null;
@@ -1356,6 +1429,19 @@ export async function runTask(options = {}) {
           : await runShellVerify(verifyCommand, repoRoot);
 
         if (gate.exitCode === 0) {
+          const codeChanged = lastModified.length > 0 || lastCreated.length > 0;
+          safeRecordSuccess({
+            shouldRecord: shouldRecordEpisodes,
+            repoRoot,
+            projectId: epProjectId,
+            gitRemote: epGitRemote,
+            touchedFiles,
+            task: effectiveGoal,
+            action: effectiveGoal,
+            fixedBy: codeChanged ? `Edited ${[...lastModified, ...lastCreated].join(', ')} (${verifyCommand})` : null,
+            codeChanged,
+            runId
+          });
           return {
             ok: true,
             verified: true,
@@ -1378,16 +1464,35 @@ export async function runTask(options = {}) {
 
         errorHash = hashFailure(gate);
         stepError = `Verification command "${verifyCommand}" exited ${gate.exitCode}:\n${gate.stderr || gate.stdout || '(no output)'}`;
+        if (repairsUsed < safeMaxRepairs && repair) {
+          safeRecordFailure({
+            shouldRecord: shouldRecordEpisodes,
+            repoRoot,
+            projectId: epProjectId,
+            gitRemote: epGitRemote,
+            touchedFiles,
+            action: verifyCommand,
+            stepError,
+            reason: 'REPAIR_ATTEMPT_FAILED',
+            runId,
+            attempt: repairsUsed
+          });
+        }
       }
     }
 
     if (!repair || repairsUsed >= safeMaxRepairs) {
       safeRecordFailure({
-        shouldRecord: Boolean(options.recordEpisodes ?? !askFn),
+        shouldRecord: shouldRecordEpisodes,
         repoRoot,
+        projectId: epProjectId,
+        gitRemote: epGitRemote,
         touchedFiles,
+        action: verifyCommand || effectiveGoal,
         stepError,
-        reason: 'VERIFY_FAILED'
+        reason: 'VERIFY_FAILED',
+        runId,
+        attempt: repairsUsed
       });
       return {
         ok: false,
@@ -1452,11 +1557,16 @@ export async function runTask(options = {}) {
           }
         }
         safeRecordFailure({
-          shouldRecord: Boolean(options.recordEpisodes ?? !askFn),
+          shouldRecord: shouldRecordEpisodes,
           repoRoot,
+          projectId: epProjectId,
+          gitRemote: epGitRemote,
           touchedFiles,
+          action: verifyCommand || effectiveGoal,
           stepError,
-          reason: escalation.reason || 'REPAIR_STAGNATED'
+          reason: escalation.reason || 'REPAIR_STAGNATED',
+          runId,
+          attempt: repairsUsed
         });
         return {
           ok: false,

@@ -1198,7 +1198,9 @@ export class RemoteMCPServer {
                   })
                 });
 
-                const timeoutMs = (resolvedEffort === 'high' || resolvedEffort === 'extra' || resolvedEffort === 'max' || normProvider === 'gemini') ? 240000 : 90000;
+                const timeoutMs = normProvider === 'gemini'
+                  ? 360000
+                  : ((resolvedEffort === 'high' || resolvedEffort === 'extra' || resolvedEffort === 'max') ? 240000 : 90000);
                 const turnOutcome = await this.awaitConsultationTurn(consult.id, normProvider, timeoutMs);
                 if (!turnOutcome.ok) {
                   let failMeta = {};
